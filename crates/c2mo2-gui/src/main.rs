@@ -7,10 +7,11 @@ mod app;
 mod bridge;
 mod progress;
 mod recents;
+mod style;
 
 use iced::window;
 
-const ICON: &[u8] = include_bytes!("../assets/icon.png");
+pub(crate) const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
 fn main() -> iced::Result {
     c2mo2_core::api::init_data_dir();
@@ -18,6 +19,7 @@ fn main() -> iced::Result {
     iced::application(app::App::new, app::App::update, app::App::view)
         .title(app::App::title)
         .subscription(app::App::subscription)
+        .theme(app::App::theme)
         .window(window::Settings {
             size: iced::Size::new(960.0, 760.0),
             min_size: Some(iced::Size::new(720.0, 560.0)),

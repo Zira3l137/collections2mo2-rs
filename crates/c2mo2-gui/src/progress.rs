@@ -5,10 +5,11 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use iced::widget::{column, container, progress_bar, scrollable, text, Column};
+use iced::widget::{column, container, progress_bar, row, scrollable, text, Column};
 use iced::{Element, Fill, Font};
 
 use crate::bridge::Event;
+use crate::style;
 
 /// The `create` pipeline's stages, for "Stage N of M".
 const STAGE_SEQUENCE: [&str; 6] = ["fetch", "download", "inspect", "install", "profile", "build"];
@@ -243,6 +244,7 @@ impl ProgressPanel {
             }
             None => (0.0, 1.0),
         };
+        let finished = !self.running && max > 0.0 && value >= max;
         let elapsed = if !self.byte_progress && self.running {
             self.stage_started
                 .map(|s| format!("elapsed {}", format_duration(s.elapsed().as_secs_f64())))
@@ -250,30 +252,67 @@ impl ProgressPanel {
         } else {
             self.rate_line.clone()
         };
-        let muted = |s: &'a str| text(s).size(13).style(text::secondary);
+
         let log: Column<'a, M> = Column::with_children(self.log.iter().map(|(level, line)| {
-            let t = text(line.as_str()).size(13).font(Font::MONOSPACE);
+            let t = text(line.as_str()).size(12).font(Font::MONOSPACE);
             match level {
-                Level::Info => t.into(),
-                Level::Warn => t.style(text::warning).into(),
-                Level::Error => t.style(text::danger).into(),
+                Level::Info if line.starts_with("== ") || line.starts_with("----- ") => t.style(style::accent).into(),
+                Level::Info => t.style(style::muted).into(),
+                Level::Warn => t.style(style::warning).into(),
+                Level::Error => t.style(style::danger).into(),
             }
         }))
-        .spacing(1)
-        .padding(6);
-        column![
-            text(self.stage_line.as_str()).size(16),
-            progress_bar(0.0..=max, value).girth(10),
-            muted(&self.counter),
-            muted(&self.current_item),
-            text(elapsed).size(13).style(text::secondary),
-            container(scrollable(log).anchor_bottom().width(Fill).height(Fill))
-                .style(container::bordered_box)
-                .height(Fill),
+        .spacing(2)
+        .padding([10, 12]);
+
+        let mut head = column![text(self.stage_line.as_str()).size(17).font(style::BOLD)].spacing(10);
+        if let Some(steps) = self.stepper() {
+            head = head.push(steps);
+        }
+        let bar = progress_bar(0.0..=max, value)
+            .girth(8)
+            .style(if finished { style::bar_done } else { style::bar });
+        let detail = row![
+            column![
+                text(self.counter.as_str()).size(13).style(style::muted),
+                text(self.current_item.as_str()).size(13).style(style::muted),
+            ]
+            .spacing(2)
+            .width(Fill),
+            text(elapsed).size(13).style(style::muted),
         ]
-        .spacing(6)
+        .spacing(12);
+
+        column![
+            container(column![head, bar, detail].spacing(10)).padding(16).width(Fill).style(style::card),
+            container(
+                scrollable(log)
+                    .anchor_bottom()
+                    .direction(style::scrollbar(0.0))
+                    .style(style::scroll)
+                    .width(Fill)
+                    .height(Fill)
+            )
+            .style(style::well)
+            .height(Fill),
+        ]
+        .spacing(10)
         .height(Fill)
         .into()
+    }
+
+    /// Six small step labels for a `create` run: done, current, still to come.
+    fn stepper<'a, M: 'a>(&'a self) -> Option<Element<'a, M>> {
+        let current = STAGE_SEQUENCE.iter().position(|s| *s == self.stage)?;
+        let steps = STAGE_SEQUENCE.iter().enumerate().map(|(i, name)| {
+            let state = match i.cmp(&current) {
+                std::cmp::Ordering::Less => style::StepState::Done,
+                std::cmp::Ordering::Equal => style::StepState::Current,
+                std::cmp::Ordering::Greater => style::StepState::Todo,
+            };
+            container(text(*name).size(12)).padding([3, 10]).style(style::step_dot(state)).into()
+        });
+        Some(row(steps).spacing(6).into())
     }
 }
 

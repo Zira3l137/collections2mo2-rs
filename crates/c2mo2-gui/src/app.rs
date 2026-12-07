@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iced::widget::{button, checkbox, column, container, pick_list, radio, row, rule, scrollable, space, text, text_input, Column};
-use iced::{time, window, Element, Fill, Subscription, Task};
+use iced::widget::{
+    button, checkbox, column, container, image, pick_list, radio, row, rule, scrollable, space, text, text_input, Button, Column, Container, Text, TextInput,
+};
+use iced::{time, window, Center, Element, Fill, Length, Subscription, Task, Theme};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use c2mo2_core::api::{self, ApiError, CollectionSummary, InstanceSummary, SignInResult, ToolChoice};
@@ -30,6 +32,7 @@ use c2mo2_core::Reporter;
 use crate::bridge::{blocking, GuiReporter};
 use crate::progress::{Level, ProgressPanel};
 use crate::recents::{self, RecentInstance};
+use crate::style::{self, StepState};
 
 const APP_NAME: &str = concat!("collections2mo2 ", env!("CARGO_PKG_VERSION"));
 const MO2_FIRST_START: Duration = Duration::from_secs(60);
@@ -392,6 +395,8 @@ pub struct App {
     m: Manage,
     /// The reporter of the running `create` or Manage action, if any.
     job: Option<Arc<GuiReporter>>,
+    theme: Theme,
+    logo: image::Handle,
 }
 
 fn confirm(title: &str, description: String, level: MessageLevel, then: impl FnOnce(bool) -> Message + Send + 'static) -> Task<Message> {
@@ -439,6 +444,8 @@ impl App {
             m: Manage::default(),
             tool_groups,
             job: None,
+            theme: style::theme(),
+            logo: image::Handle::from_bytes(crate::ICON),
         };
         let mut task = Task::none();
         if api::has_saved_signin() {
@@ -1256,6 +1263,10 @@ impl App {
 
     // ------------------------------------------------------------------------ view
 
+    pub fn theme(&self) -> Theme {
+        self.theme.clone()
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let body = match self.page {
             Page::SignIn => self.view_signin(),
@@ -1268,140 +1279,293 @@ impl App {
             Page::Progress => self.view_progress(),
             Page::Manage => self.view_manage(),
         };
-        let mut layout = Column::new().spacing(10).padding(14);
-        if self.page != Page::SignIn {
-            let account = if self.checking_signin {
-                "checking...".to_string()
-            } else {
-                match &self.signin {
-                    Some(s) => format!("Signed in as {} ({})", s.name, if s.is_premium { "Premium" } else { "not Premium" }),
-                    None => "Not signed in".into(),
-                }
-            };
-            let label = if self.signin.is_some() { "Account" } else { "Sign in" };
-            layout = layout.push(
-                row![
-                    text(account).size(13).style(text::secondary),
-                    space().width(Fill),
-                    button(text(label).size(13))
-                        .style(button::secondary)
-                        .on_press_maybe((!self.busy()).then_some(Message::Goto(Page::SignIn))),
-                ]
-                .align_y(iced::Center),
-            );
-            layout = layout.push(rule::horizontal(1));
+        let mut layout = Column::new().push(self.view_header());
+        if let Some(steps) = self.view_stepper() {
+            layout = layout.push(steps);
         }
-        layout = layout.push(container(body).height(Fill).width(Fill));
-        if self.page != Page::Progress {
-            let back = button("Back")
-                .style(button::secondary)
-                .on_press_maybe((!self.history.is_empty() && !self.busy()).then_some(Message::Back));
-            let mut nav = row![back, space().width(Fill)];
-            if self.page.has_next() {
-                nav = nav.push(button("Next").on_press_maybe((self.ready() && !self.busy()).then_some(Message::Next)));
-            }
-            layout = layout.push(nav);
+        layout = layout.push(
+            container(container(body).max_width(CONTENT_WIDTH).width(Fill).height(Fill))
+                .center_x(Fill)
+                .height(Fill)
+                .padding([20, 24]),
+        );
+        if let Some(footer) = self.view_footer() {
+            layout = layout.push(footer);
         }
         layout.into()
     }
 
+    fn view_header(&self) -> Element<'_, Message> {
+        let brand = row![
+            image(self.logo.clone()).width(28).height(28),
+            text("collections2mo2").size(17).font(style::BOLD),
+            text(concat!("v", env!("CARGO_PKG_VERSION"))).size(12).style(style::muted),
+        ]
+        .spacing(10)
+        .align_y(Center);
+        let mut right = row![].spacing(10).align_y(Center);
+        if self.page != Page::SignIn {
+            let account: Element<'_, Message> = if self.checking_signin {
+                text("checking sign-in...").size(13).style(style::muted).into()
+            } else {
+                match &self.signin {
+                    Some(s) => {
+                        let tier = if s.is_premium { "Premium" } else { "Free" };
+                        container(
+                            row![
+                                text(s.name.as_str()).size(13),
+                                text(tier).size(12).style(if s.is_premium { style::accent } else { style::warning }),
+                            ]
+                            .spacing(8),
+                        )
+                        .padding([4, 12])
+                        .style(style::chip)
+                        .into()
+                    }
+                    None => text("Not signed in").size(13).style(style::warning).into(),
+                }
+            };
+            let label = if self.signin.is_some() { "Account" } else { "Sign in" };
+            right = right.push(account).push(
+                button(text(label).size(13))
+                    .padding([5, 12])
+                    .style(style::button_ghost)
+                    .on_press_maybe((!self.busy()).then_some(Message::Goto(Page::SignIn))),
+            );
+        }
+        container(row![brand, space().width(Fill), right].align_y(Center))
+            .padding([12, 20])
+            .width(Fill)
+            .style(style::header)
+            .into()
+    }
+
+    /// The five wizard steps between Home and Progress.
+    fn view_stepper(&self) -> Option<Element<'_, Message>> {
+        const STEPS: [Page; 5] = [Page::Collection, Page::Location, Page::Tools, Page::Display, Page::Review];
+        let current = STEPS.iter().position(|p| *p == self.page)?;
+        let names = ["Collection", "Location", "Tools", "Display", "Review"];
+        let mut r = row![].spacing(8).align_y(Center);
+        for (i, name) in names.iter().enumerate() {
+            let state = match i.cmp(&current) {
+                std::cmp::Ordering::Less => StepState::Done,
+                std::cmp::Ordering::Equal => StepState::Current,
+                std::cmp::Ordering::Greater => StepState::Todo,
+            };
+            if i > 0 {
+                r = r.push(container(rule::horizontal(1)).width(24));
+            }
+            let dot = container(text((i + 1).to_string()).size(12).font(style::BOLD))
+                .center(22)
+                .style(style::step_dot(state));
+            let label = text(*name).size(13);
+            let label = if state == StepState::Todo { label.style(style::muted) } else { label };
+            r = r.push(row![dot, label].spacing(8).align_y(Center));
+        }
+        Some(
+            container(container(r).max_width(CONTENT_WIDTH).width(Fill))
+                .center_x(Fill)
+                .padding(iced::Padding {
+                    top: 14.0,
+                    right: 24.0,
+                    bottom: 0.0,
+                    left: 24.0,
+                })
+                .into(),
+        )
+    }
+
+    fn view_footer(&self) -> Option<Element<'_, Message>> {
+        if self.page == Page::Progress {
+            return None;
+        }
+        let can_back = !self.history.is_empty() && !self.busy();
+        let review = self.page == Page::Review;
+        if !can_back && !self.page.has_next() && !review {
+            return None;
+        }
+        let mut nav = row![].align_y(Center);
+        if can_back {
+            nav = nav.push(ghost("Back").on_press(Message::Back));
+        }
+        nav = nav.push(space().width(Fill));
+        if self.page.has_next() {
+            nav = nav.push(primary("Continue").on_press_maybe((self.ready() && !self.busy()).then_some(Message::Next)));
+        } else if review {
+            nav = nav.push(primary("Start building").on_press_maybe((!self.busy()).then_some(Message::Start)));
+        }
+        Some(
+            container(container(nav).max_width(CONTENT_WIDTH).width(Fill))
+                .center_x(Fill)
+                .padding([12, 24])
+                .style(style::footer)
+                .into(),
+        )
+    }
+
     fn view_signin(&self) -> Element<'_, Message> {
         let waiting = self.signin_cancel.is_some();
-        let mut buttons = row![button("Sign in with Nexus Mods").on_press_maybe((!waiting).then_some(Message::SignInStart))].spacing(8);
+        let mut buttons = row![primary("Sign in with Nexus Mods").on_press_maybe((!waiting).then_some(Message::SignInStart))].spacing(10);
         if waiting {
-            buttons = buttons.push(button("Cancel").style(button::secondary).on_press(Message::SignInCancel));
+            buttons = buttons.push(secondary("Cancel").on_press(Message::SignInCancel));
         } else if self.signin.is_some() {
-            buttons = buttons.push(button("Sign out").style(button::secondary).on_press(Message::SignOut));
+            buttons = buttons.push(secondary("Sign out").on_press(Message::SignOut));
         }
         let status = match (&self.signin, self.signin_status.is_empty()) {
             (Some(s), true) => signed_in_text(s),
             _ => self.signin_status.clone(),
         };
-        column![
-            text("Sign in").size(24),
-            text("collections2mo2 downloads mod files straight from Nexus Mods on your behalf. It connects through Nexus's official sign-in (OAuth) in your browser, so this app never sees your password."),
-            text("Automatic downloads require a Nexus Premium membership -- without Premium, Nexus will not issue the direct download links this tool needs."),
-            text("The sign-in token Nexus hands back is stored only on this PC (in the system credential store), never sent anywhere except to Nexus Mods itself."),
+        let point =
+            |title: &'static str, body: &'static str| column![text(title).size(14).font(style::BOLD), text(body).size(13).style(style::muted)].spacing(3);
+        let mut c = column![
+            image(self.logo.clone()).width(56).height(56),
+            text("Sign in to Nexus Mods").size(26).font(style::BOLD),
+            text("collections2mo2 downloads mod files straight from Nexus Mods on your behalf.").style(style::muted),
+            point(
+                "Official browser sign-in",
+                "It connects through Nexus's OAuth sign-in in your browser, so this app never sees your password."
+            ),
+            point(
+                "Premium for automatic downloads",
+                "Without Premium, Nexus will not issue the direct download links this tool needs."
+            ),
+            point(
+                "Stays on this PC",
+                "The token Nexus hands back is kept in the system credential store and only ever sent to Nexus Mods."
+            ),
             buttons,
-            text(status),
+        ]
+        .spacing(16);
+        if !status.is_empty() {
+            let t = text(status).size(13);
+            c = c.push(if self.signin.is_some() {
+                t.style(style::success)
+            } else {
+                t.style(style::muted)
+            });
+        }
+        column![
+            card(c).padding(28),
             space().height(Fill),
-            button(text("Manage access on nexusmods.com").size(13)).style(button::text).on_press(Message::OpenAuthorizedApps),
+            ghost("Manage access on nexusmods.com").on_press(Message::OpenAuthorizedApps),
         ]
         .spacing(12)
         .into()
     }
 
     fn view_home(&self) -> Element<'_, Message> {
-        let big = |label: &'static str, msg: Message| button(text(label).size(16)).padding(14).width(Fill).on_press(msg);
+        let choice = |title: &'static str, body: &'static str, msg: Message| {
+            button(column![text(title).size(18).font(style::BOLD), text(body).size(13).style(style::muted)].spacing(6))
+                .padding(22)
+                .width(Fill)
+                .style(style::button_card)
+                .on_press(msg)
+        };
         let mut col = column![
-            text("What would you like to do?").size(24),
-            big("Create a new instance from a Nexus collection", Message::Goto(Page::Collection)),
-            big("Manage an existing instance", Message::Goto(Page::Manage)),
+            page_title(
+                "What would you like to do?",
+                "Build a portable Mod Organizer 2 instance, or look after one you already have."
+            ),
+            row![
+                choice(
+                    "Create a new instance",
+                    "Turn a Nexus Mods collection into a self-contained MO2 instance.",
+                    Message::Goto(Page::Collection)
+                ),
+                choice(
+                    "Manage an existing instance",
+                    "Add or update collections, install tools, or export to Wabbajack.",
+                    Message::Goto(Page::Manage)
+                ),
+            ]
+            .spacing(14),
         ]
-        .spacing(12);
+        .spacing(18);
         if !self.home_recents.is_empty() {
-            let mut recent = Column::new().spacing(6);
+            let mut recent = Column::new().spacing(8);
             for r in &self.home_recents {
                 let name = if r.collection_name.is_empty() {
-                    r.path.clone()
+                    r.path.as_str()
                 } else {
-                    r.collection_name.clone()
+                    r.collection_name.as_str()
                 };
                 recent = recent.push(
-                    button(text(format!("Open {name} at {}", r.path)))
-                        .style(button::secondary)
-                        .width(Fill)
-                        .on_press(Message::OpenManage(r.path.clone())),
+                    button(
+                        row![
+                            column![text(name).size(15).font(style::BOLD), text(r.path.as_str()).size(12).style(style::muted)]
+                                .spacing(3)
+                                .width(Fill),
+                            text("Open").size(13).style(style::accent),
+                        ]
+                        .align_y(Center),
+                    )
+                    .padding([12, 16])
+                    .width(Fill)
+                    .style(style::button_card)
+                    .on_press(Message::OpenManage(r.path.clone())),
                 );
             }
-            col = col.push(text("Recent instances").size(16)).push(recent);
+            col = col.push(label("RECENT INSTANCES")).push(recent);
         }
-        scrollable(col).into()
+        scroll(col).into()
     }
 
     fn view_collection(&self) -> Element<'_, Message> {
         let w = &self.w;
-        let mut col = column![
-            text("Nexus Mods collection URL:"),
+        let mut fetch_row = column![
+            label("COLLECTION URL"),
             row![
-                text_input("https://www.nexusmods.com/games/skyrimspecialedition/collections/xxxxxx", &w.url)
+                input("https://www.nexusmods.com/games/skyrimspecialedition/collections/xxxxxx", &w.url)
                     .on_input(Message::UrlChanged)
                     .on_submit(Message::Fetch),
-                button("Fetch").on_press_maybe((!w.fetching).then_some(Message::Fetch)),
+                primary(if w.fetching { "Fetching..." } else { "Fetch" }).on_press_maybe((!w.fetching).then_some(Message::Fetch)),
             ]
-            .spacing(8),
-            text(w.fetch_status.as_str()),
+            .spacing(10)
+            .align_y(Center),
         ]
-        .spacing(10);
-        if let Some(s) = &w.summary {
-            col = col.push(
-                container(
-                    column![
-                        text(format!("{} by {}", s.name, s.author)).size(18),
-                        text(format!(
-                            "{} mods, {}, latest revision {}",
-                            s.mod_count,
-                            api::format_bytes(s.total_size.max(0) as u64),
-                            s.latest_revision_number
-                        )),
-                        row![
-                            text("Revision:"),
-                            pick_list(w.revisions.as_slice(), w.revision.clone(), Message::RevisionPicked)
-                        ]
-                        .spacing(8)
-                        .align_y(iced::Center),
-                    ]
-                    .spacing(8),
-                )
-                .padding(12)
-                .width(Fill)
-                .style(container::bordered_box),
-            );
-            if !s.summary.is_empty() {
-                col = col.push(text(s.summary.as_str()).size(13).style(text::secondary));
-            }
+        .spacing(8);
+        if !w.fetch_status.is_empty() {
+            let t = text(w.fetch_status.as_str()).size(13);
+            fetch_row = fetch_row.push(if w.fetching { t.style(style::muted) } else { t.style(style::danger) });
         }
-        col.into()
+        let mut col = column![
+            page_title("Pick a collection", "Paste the link of a Nexus Mods collection and fetch its details."),
+            card(fetch_row),
+        ]
+        .spacing(16);
+        if let Some(s) = &w.summary {
+            let stat = |v: String| container(text(v).size(12)).padding([4, 10]).style(style::chip);
+            let mut c = column![
+                column![
+                    text(s.name.as_str()).size(21).font(style::BOLD),
+                    text(format!("by {}", s.author)).size(13).style(style::muted)
+                ]
+                .spacing(2),
+                row![
+                    stat(format!("{} mods", s.mod_count)),
+                    stat(api::format_bytes(s.total_size.max(0) as u64)),
+                    stat(format!("latest revision {}", s.latest_revision_number)),
+                ]
+                .spacing(8),
+            ]
+            .spacing(14);
+            if !s.summary.is_empty() {
+                c = c.push(text(s.summary.as_str()).size(13).style(style::muted));
+            }
+            c = c.push(
+                row![
+                    text("Revision").size(13).style(style::muted),
+                    pick_list(w.revisions.as_slice(), w.revision.clone(), Message::RevisionPicked)
+                        .text_size(14)
+                        .padding([7, 12])
+                        .style(style::pick),
+                ]
+                .spacing(12)
+                .align_y(Center),
+            );
+            col = col.push(card(c));
+        }
+        scroll(col).into()
     }
 
     fn view_location(&self) -> Element<'_, Message> {
@@ -1412,128 +1576,128 @@ impl App {
             .downloads_path()
             .map(|p| api::downloads_path_warnings(&p, w.instance_path().as_deref(), game.as_deref()))
             .unwrap_or_default();
-        let warn = |lines: Vec<String>| text(lines.join("\n")).style(text::warning);
 
         let mut inst = column![row![
-            text_input("instance folder", &w.instance).on_input(Message::InstanceChanged),
-            button("Browse...").style(button::secondary).on_press(Message::Browse(PickTarget::Instance)),
+            input("instance folder", &w.instance).on_input(Message::InstanceChanged),
+            secondary("Browse...").on_press(Message::Browse(PickTarget::Instance)),
         ]
-        .spacing(8)]
-        .spacing(6);
+        .spacing(10)]
+        .spacing(10);
         if !inst_warnings.is_empty() {
-            inst = inst.push(warn(inst_warnings));
+            inst = inst.push(notice(inst_warnings.join("\n"), style::WARNING));
         }
         if w.preset_instance_dir.is_some() {
-            inst = inst.push(text("Reusing the existing instance folder and its downloads.").size(13).style(text::secondary));
+            inst = inst.push(hint("Reusing the existing instance folder and its downloads."));
         }
 
         let locked = w.downloads_locked.is_some();
         let mut dl = column![row![
-            text_input("(inside the instance)", &w.downloads).on_input_maybe((!locked).then_some(Message::DownloadsChanged)),
-            button("Browse...")
-                .style(button::secondary)
-                .on_press_maybe((!locked).then_some(Message::Browse(PickTarget::Downloads))),
+            input("(inside the instance)", &w.downloads).on_input_maybe((!locked).then_some(Message::DownloadsChanged)),
+            secondary("Browse...").on_press_maybe((!locked).then_some(Message::Browse(PickTarget::Downloads))),
         ]
-        .spacing(8)]
-        .spacing(6);
+        .spacing(10)]
+        .spacing(10);
         let note = w
             .downloads_locked
             .clone()
             .unwrap_or_else(|| "Leave empty to keep archives in <instance>\\downloads. Pick another drive if mods and downloads should not share one.".into());
-        dl = dl.push(text(note).size(13).style(text::secondary));
+        dl = dl.push(hint(note));
         if !dl_warnings.is_empty() {
-            dl = dl.push(warn(dl_warnings));
+            dl = dl.push(notice(dl_warnings.join("\n"), style::WARNING));
         }
 
         let mut g = column![row![
-            text_input("game folder", &w.game).on_input(Message::GameChanged),
-            button("Browse...").style(button::secondary).on_press(Message::Browse(PickTarget::Game)),
+            input("game folder", &w.game).on_input(Message::GameChanged),
+            secondary("Browse...").on_press(Message::Browse(PickTarget::Game)),
         ]
-        .spacing(8)]
-        .spacing(6);
+        .spacing(10)]
+        .spacing(10);
         match &game {
-            Some(p) if p.is_dir() => g = g.push(text(format!("found: {}", p.display())).size(13)),
-            Some(_) => g = g.push(text("that folder does not exist").size(13).style(text::danger)),
+            Some(p) if p.is_dir() => g = g.push(text(format!("Found {}", p.display())).size(13).style(style::success)),
+            Some(_) => g = g.push(text("That folder does not exist.").size(13).style(style::danger)),
             None => {}
         }
         if let Some((status, msg)) = &w.version_check {
-            if *status != VersionStatus::Unknown {
-                let t = text(msg.as_str()).size(13);
-                g = g.push(if *status == VersionStatus::Match {
-                    t.style(text::secondary)
-                } else {
-                    t.style(text::warning)
-                });
+            match status {
+                VersionStatus::Unknown => {}
+                VersionStatus::Match => g = g.push(hint(msg.clone())),
+                VersionStatus::Mismatch => g = g.push(notice(msg.clone(), style::WARNING)),
             }
         }
         g = g.push(
-            checkbox(w.stock_game)
-                .label("Copy the game into the instance (recommended)")
-                .on_toggle(Message::StockToggled),
-        );
-        g = g.push(
-            text("Keeps every patcher (LOD generation, Nemesis/Pandora, xEdit patches) off your real Steam install -- nothing about the collection can ever corrupt it.")
-                .size(13)
-                .style(text::secondary),
+            column![
+                checkbox(w.stock_game)
+                    .label("Copy the game into the instance (recommended)")
+                    .text_size(14)
+                    .on_toggle(Message::StockToggled),
+                container(hint(
+                    "Keeps every patcher (LOD generation, Nemesis/Pandora, xEdit patches) off your real Steam install -- nothing about the collection can ever corrupt it."
+                ))
+                .padding(INDENT),
+            ]
+            .spacing(4),
         );
         if let Some(free) = w.free_space {
-            let mut line = format!("free space at target: {}", api::format_bytes(free));
             let size = w.game_size.as_ref().filter(|(p, _)| Some(p) == game.as_ref()).map(|(_, s)| *s);
-            let mut short = false;
-            if let (true, Some(size)) = (w.stock_game, size) {
-                line.push_str(&format!("  |  game copy needed: ~{}", api::format_bytes(size)));
-                short = size > free;
+            let needed = size.filter(|_| w.stock_game);
+            let mut stats = row![stat_block("Free at target", api::format_bytes(free))].spacing(28);
+            if let Some(n) = needed {
+                stats = stats.push(stat_block("Game copy needs", format!("~{}", api::format_bytes(n))));
             }
-            g = g.push(if short {
-                text(format!("WARNING: not enough free space. {line}")).style(text::danger)
-            } else {
-                text(line).size(13)
-            });
+            g = g.push(stats);
+            if needed.is_some_and(|n| n > free) {
+                g = g.push(notice("Not enough free space for the game copy.".into(), style::DANGER));
+            }
         }
 
-        scrollable(
+        scroll(
             column![
+                page_title(
+                    "Where should it go?",
+                    "Choose the instance folder and point at your Skyrim Special Edition install."
+                ),
                 section("Instance folder", inst),
                 section("Downloads folder (optional)", dl),
-                section("Game folder (Skyrim Special Edition)", g)
+                section("Game folder", g),
             ]
-            .spacing(12),
+            .spacing(16),
         )
         .into()
     }
 
     fn view_tools(&self) -> Element<'_, Message> {
-        let mut col = column![text(
-            "Optional modding tools, installed into Tools\\ in the instance and registered as MO2 executables. Defaults are pre-ticked."
+        let mut col = column![page_title(
+            "Modding tools",
+            "Installed into Tools\\ in the instance and registered as MO2 executables. Defaults are pre-ticked."
         )]
-        .spacing(10);
+        .spacing(16);
         for (group, entries) in &self.tool_groups {
-            let mut g = Column::new().spacing(4).push(text(capitalize(group)).size(16));
+            let mut g = Column::new().spacing(12);
             for t in entries {
-                let label = match t.size_hint_mb {
-                    Some(mb) => format!("{}  (~{mb} MB)", t.name),
-                    None => t.name.clone(),
-                };
                 let checked = self.w.tools.get(&t.id).copied().unwrap_or(false);
                 let id = t.id.clone();
-                let cb = checkbox(checked && !t.disabled).label(label);
-                if t.disabled {
-                    g = g.push(cb);
-                    g = g.push(
-                        text(format!("    {}", if t.note.is_empty() { "not yet installable" } else { &t.note }))
-                            .size(13)
-                            .style(text::secondary),
-                    );
+                let cb = checkbox(checked && !t.disabled).label(t.name.clone()).text_size(14);
+                let cb = if t.disabled {
+                    cb
                 } else {
-                    g = g.push(cb.on_toggle(move |on| Message::ToolToggled(id.clone(), on)));
-                    if !t.requires.is_empty() {
-                        g = g.push(text(format!("    requires: {}", t.requires)).size(13).style(text::secondary));
-                    }
+                    cb.on_toggle(move |on| Message::ToolToggled(id.clone(), on))
+                };
+                let mut line = row![cb, space().width(Fill)].align_y(Center);
+                if let Some(mb) = t.size_hint_mb {
+                    line = line.push(text(format!("~{mb} MB")).size(12).style(style::muted));
                 }
+                let mut item = column![line].spacing(3);
+                if t.disabled {
+                    let why = if t.note.is_empty() { "not yet installable" } else { t.note.as_str() };
+                    item = item.push(container(hint(why.to_string())).padding(INDENT));
+                } else if !t.requires.is_empty() {
+                    item = item.push(container(hint(format!("Requires {}", t.requires))).padding(INDENT));
+                }
+                g = g.push(item);
             }
-            col = col.push(container(g).padding(10).width(Fill).style(container::bordered_box));
+            col = col.push(section_owned(capitalize(group), g));
         }
-        scrollable(col).into()
+        scroll(col).into()
     }
 
     fn view_display(&self) -> Element<'_, Message> {
@@ -1545,54 +1709,69 @@ impl App {
         let sel = Some(w.resolution);
         let custom_ok = w.custom_size().is_some();
         let mut res = column![
-            text("Resolution").size(16),
-            radio("Keep (recommended)", Resolution::Keep, sel, Message::ResolutionPicked),
-            radio(auto, Resolution::Auto, sel, Message::ResolutionPicked),
-            radio("Custom:", Resolution::Custom, sel, Message::ResolutionPicked),
+            radio("Keep (recommended)", Resolution::Keep, sel, Message::ResolutionPicked).text_size(14),
+            radio(auto, Resolution::Auto, sel, Message::ResolutionPicked).text_size(14),
             row![
-                space().width(20),
-                text_input("1920", &w.width).on_input(Message::WidthChanged).width(90),
-                text("x"),
-                text_input("1080", &w.height).on_input(Message::HeightChanged).width(90),
+                radio("Custom", Resolution::Custom, sel, Message::ResolutionPicked).text_size(14),
+                input("1920", &w.width).on_input(Message::WidthChanged).width(90),
+                text("x").style(style::muted),
+                input("1080", &w.height).on_input(Message::HeightChanged).width(90),
             ]
-            .spacing(6)
-            .align_y(iced::Center),
+            .spacing(10)
+            .align_y(Center),
         ]
-        .spacing(6);
+        .spacing(12);
         if w.resolution == Resolution::Custom && !custom_ok {
-            res = res.push(text("Width must be 640-7680 and height 480-4320.").size(13).style(text::warning));
+            res = res.push(notice("Width must be 640-7680 and height 480-4320.".into(), style::WARNING));
         }
-        column![
-            text("Keep uses your own My Games INIs as-is -- or, if the collection ships its own display settings (SSE Display Tweaks), those. Auto-detect reads this PC's primary monitor. Anything else is applied as an explicit override."),
-            text("If a collection ships SSE Display Tweaks, it overrides SkyrimPrefs.ini's display settings entirely -- so when you choose anything other than Keep here, c2mo2 also writes a small override mod on top of it, so your choice still applies.").size(13).style(text::secondary),
-            container(res).padding(10).width(Fill).style(container::bordered_box),
-            row![
-                text("VSync:"),
-                pick_list(Choice::VSYNC, Some(w.vsync), Message::VsyncPicked),
-                space().width(20),
-                text("Window mode:"),
-                pick_list(Choice::WINDOW, Some(w.window), Message::WindowPicked),
+        let pick = |title: &'static str, list: Element<'static, Message>| column![label(title), list].spacing(8).width(Fill);
+        scroll(
+            column![
+                page_title(
+                    "Display settings",
+                    "Keep uses your own My Games INIs, or the collection's SSE Display Tweaks settings when it ships them."
+                ),
+                section("Resolution", res),
+                card(
+                    row![
+                        pick(
+                            "VSYNC",
+                            pick_list(Choice::VSYNC, Some(w.vsync), Message::VsyncPicked)
+                                .text_size(14).padding([7, 12])
+                                .width(Fill)
+                                .style(style::pick)
+                                .into()
+                        ),
+                        pick(
+                            "WINDOW MODE",
+                            pick_list(Choice::WINDOW, Some(w.window), Message::WindowPicked)
+                                .text_size(14).padding([7, 12])
+                                .width(Fill)
+                                .style(style::pick)
+                                .into()
+                        ),
+                    ]
+                    .spacing(20)
+                ),
+                hint(
+                    "If a collection ships SSE Display Tweaks, it overrides SkyrimPrefs.ini's display settings entirely -- so when you choose anything other than Keep here, c2mo2 also writes a small override mod on top of it, so your choice still applies."
+                ),
             ]
-            .spacing(8)
-            .align_y(iced::Center),
-        ]
-        .spacing(12)
+            .spacing(16),
+        )
         .into()
     }
 
     fn view_review(&self) -> Element<'_, Message> {
         let w = &self.w;
-        let mut lines: Vec<(String, String)> = Vec::new();
+        let mut lines: Vec<(&'static str, String)> = Vec::new();
         if let Some(s) = &self.signin {
-            lines.push((
-                "Signed in as".into(),
-                format!("{} ({})", s.name, if s.is_premium { "Premium" } else { "not Premium" }),
-            ));
+            lines.push(("Signed in as", format!("{} ({})", s.name, if s.is_premium { "Premium" } else { "not Premium" })));
         }
         if let Some(s) = &w.summary {
             let rev = w.revision.as_ref().map_or(s.revision_number, |r| r.0);
             lines.push((
-                "Collection".into(),
+                "Collection",
                 format!(
                     "{} by {} -- revision {rev} ({} mods, {})",
                     s.name,
@@ -1607,12 +1786,12 @@ impl App {
         } else {
             ""
         };
-        lines.push(("Instance folder".into(), format!("{}{reused}", w.instance.trim())));
+        lines.push(("Instance folder", format!("{}{reused}", w.instance.trim())));
         lines.push((
-            "Downloads folder".into(),
+            "Downloads folder",
             w.downloads_path().map_or("(inside the instance)".into(), |p| p.display().to_string()),
         ));
-        lines.push(("Game folder".into(), w.game.trim().to_string()));
+        lines.push(("Game folder", w.game.trim().to_string()));
         if let Some((status, msg)) = &w.version_check {
             let line = if *status == VersionStatus::Match {
                 let targets: Vec<String> = w
@@ -1628,37 +1807,42 @@ impl App {
             } else {
                 msg.clone()
             };
-            lines.push(("Game version".into(), line));
+            lines.push(("Game version", line));
         }
-        lines.push(("Copy game into instance".into(), if w.stock_game { "yes" } else { "no" }.into()));
+        lines.push(("Copy game into instance", if w.stock_game { "yes" } else { "no" }.into()));
         let tools = w.tool_ids();
-        lines.push(("Tools".into(), if tools.is_empty() { "(none)".into() } else { tools.join(", ") }));
+        lines.push(("Tools", if tools.is_empty() { "(none)".into() } else { tools.join(", ") }));
         lines.push((
-            "Display".into(),
+            "Display",
             format!("resolution={}, vsync={}, window={}", w.resolution_value(), w.vsync.value(), w.window.value()),
         ));
-        let mut grid = Column::new().spacing(6);
-        for (k, v) in lines {
-            grid = grid.push(row![text(format!("{k}:")).width(190), text(v)].spacing(8));
+        let mut grid = Column::new().spacing(12);
+        for (i, (k, v)) in lines.into_iter().enumerate() {
+            if i > 0 {
+                grid = grid.push(rule::horizontal(1));
+            }
+            grid = grid.push(row![text(k).size(13).style(style::muted).width(200), text(v).size(14)].spacing(12));
         }
-        column![
-            text("Review").size(24),
-            container(grid).padding(12).width(Fill).style(container::bordered_box),
-            checkbox(w.skip_errors)
-                .label("Continue when a mod cannot be downloaded or installed (skipped mods are listed at the end)")
-                .on_toggle(Message::SkipErrors),
-            button(text("Start").size(16))
-                .padding(12)
-                .on_press_maybe((!self.busy()).then_some(Message::Start)),
-        ]
-        .spacing(14)
+        scroll(
+            column![
+                page_title("Ready to build", "Check the plan, then start. Every stage is resumable if it stops part way."),
+                card(grid),
+                card(
+                    checkbox(w.skip_errors)
+                        .label("Continue when a mod cannot be downloaded or installed (skipped mods are listed at the end)")
+                        .text_size(14)
+                        .on_toggle(Message::SkipErrors)
+                ),
+            ]
+            .spacing(16),
+        )
         .into()
     }
 
     fn view_progress(&self) -> Element<'_, Message> {
         let w = &self.w;
         let running = w.outcome == Some(RunOutcome::Running);
-        let mut col = column![w.panel.view()].spacing(10).height(Fill);
+        let mut col = column![w.panel.view()].spacing(12).height(Fill);
         if !w.skipped.is_empty() {
             let mut lines: Vec<String> = w
                 .skipped
@@ -1669,24 +1853,28 @@ impl App {
             if w.skipped.len() > MAX_SKIPPED_LINES {
                 lines.push(format!("... +{} more", w.skipped.len() - MAX_SKIPPED_LINES));
             }
-            col = col.push(text(format!("Skipped mods:\n{}", lines.join("\n"))).style(text::warning));
-            col = col.push(text("They are not in the instance. Install them by hand, or re-run once Nexus serves them.").size(13));
+            col = col.push(notice(
+                format!(
+                    "{} mod(s) were skipped and are not in the instance. Install them by hand, or re-run once Nexus serves them.\n{}",
+                    w.skipped.len(),
+                    lines.join("\n")
+                ),
+                style::WARNING,
+            ));
         }
-        let mut buttons = row![].spacing(8);
+        let mut buttons = row![].spacing(10).align_y(Center);
         if running {
             let cancelling = self.job.as_ref().is_some_and(|j| j.cancelled());
-            buttons = buttons.push(
-                button("Cancel")
-                    .style(button::danger)
-                    .on_press_maybe((!cancelling).then_some(Message::CancelOperation)),
-            );
+            buttons = buttons
+                .push(space().width(Fill))
+                .push(danger(if cancelling { "Cancelling..." } else { "Cancel" }).on_press_maybe((!cancelling).then_some(Message::CancelOperation)));
         } else {
+            buttons = buttons.push(ghost("Back to start").on_press(Message::ResetHome)).push(space().width(Fill));
             if w.outcome == Some(RunOutcome::Succeeded) {
                 buttons = buttons
-                    .push(button("Launch Mod Organizer").on_press_maybe(w.launch_settles.is_none().then_some(Message::LaunchMo2)))
-                    .push(button("Open folder").style(button::secondary).on_press(Message::OpenFolder));
+                    .push(secondary("Open folder").on_press(Message::OpenFolder))
+                    .push(primary("Launch Mod Organizer").on_press_maybe(w.launch_settles.is_none().then_some(Message::LaunchMo2)));
             }
-            buttons = buttons.push(button("Back to start").style(button::secondary).on_press(Message::ResetHome));
         }
         col.push(buttons).into()
     }
@@ -1696,179 +1884,273 @@ impl App {
         let busy = self.busy();
         let idle = |msg: Message| (!busy).then_some(msg);
         let selected_recent = m.recents.iter().find(|r| Some(Path::new(&r.path)) == m.instance.as_deref()).cloned();
-        let mut col = column![
-            button("<- Back to start").style(button::secondary).on_press_maybe(idle(Message::ResetHome)),
-            row![
-                text("Recent:"),
-                pick_list(m.recents.as_slice(), selected_recent, Message::ManageRecent)
-                    .placeholder("(choose a recent instance)")
-                    .width(Fill),
-            ]
-            .spacing(8)
-            .align_y(iced::Center),
-            row![
-                text_input("path to an existing c2mo2 instance", &m.path)
-                    .on_input(Message::ManagePath)
-                    .on_submit(Message::ManageLoad),
-                button("Browse...")
-                    .style(button::secondary)
-                    .on_press_maybe(idle(Message::Browse(PickTarget::Manage))),
-                button("Load").on_press_maybe((!busy && !m.loading).then_some(Message::ManageLoad)),
-            ]
-            .spacing(8),
+        let mut open = column![row![
+            input("path to an existing c2mo2 instance", &m.path)
+                .on_input(Message::ManagePath)
+                .on_submit(Message::ManageLoad),
+            secondary("Browse...").on_press_maybe(idle(Message::Browse(PickTarget::Manage))),
+            primary(if m.loading { "Loading..." } else { "Load" }).on_press_maybe((!busy && !m.loading).then_some(Message::ManageLoad)),
         ]
-        .spacing(8);
-        if !m.status.is_empty() {
-            col = col.push(text(m.status.as_str()));
+        .spacing(10),]
+        .spacing(10);
+        if !m.recents.is_empty() {
+            open = open.push(
+                pick_list(m.recents.as_slice(), selected_recent, Message::ManageRecent)
+                    .placeholder("Recent instances")
+                    .text_size(14)
+                    .padding([7, 12])
+                    .width(Fill)
+                    .style(style::pick),
+            );
         }
+        if !m.status.is_empty() {
+            open = open.push(text(m.status.as_str()).size(13).style(style::muted));
+        }
+        let mut col = column![
+            page_title("Manage an instance", "Layer collections, update them, add tools or export to Wabbajack."),
+            card(open),
+        ]
+        .spacing(16);
         let Some(s) = &m.summary else {
             if m.ran {
                 col = col.push(m.panel.view());
             }
-            return col.into();
+            return col.height(Fill).into();
         };
 
         if !s.layers.iter().any(|l| l.is_base) {
-            col = col.push(
-                container(
+            col = col.push(card(
+                row![
                     column![
-                        text("No collection in this instance").size(16),
-                        text("This instance has no collection. Set one up here to reuse its downloads."),
-                        button("Set up a collection here...").on_press_maybe(idle(Message::SetupHere)),
+                        text("No collection in this instance").size(15).font(style::BOLD),
+                        hint("Set one up here to reuse its downloads."),
                     ]
-                    .spacing(6),
-                )
-                .padding(10)
-                .width(Fill)
-                .style(container::bordered_box),
-            );
+                    .spacing(4)
+                    .width(Fill),
+                    primary("Set up a collection here...").on_press_maybe(idle(Message::SetupHere)),
+                ]
+                .align_y(Center),
+            ));
         }
 
-        let mut info = format!(
-            "{} -- {}, MO2 {}, {} user mod(s)",
-            s.out.display(),
-            if s.game_name.is_empty() { &s.game_domain } else { &s.game_name },
-            if s.mo2_version.is_empty() { "?" } else { &s.mo2_version },
-            s.user_mod_count
-        );
+        let chip = |v: String| container(text(v).size(12)).padding([4, 10]).style(style::chip);
+        let remove = if busy {
+            danger("Cancel").on_press(Message::CancelOperation)
+        } else {
+            danger("Remove instance...").on_press(Message::RemoveInstance)
+        };
+        let mut info = column![
+            row![text(s.out.display().to_string()).size(15).font(style::BOLD).width(Fill), remove].align_y(Center),
+            row![
+                chip(if s.game_name.is_empty() { s.game_domain.clone() } else { s.game_name.clone() }),
+                chip(format!("MO2 {}", if s.mo2_version.is_empty() { "?" } else { &s.mo2_version })),
+                chip(format!("{} user mod(s)", s.user_mod_count)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10);
         if s.downloads_dir != s.out.join("downloads") {
-            info.push_str(&format!("\nDownloads: {}", s.downloads_dir.display()));
+            info = info.push(hint(format!("Downloads: {}", s.downloads_dir.display())));
         }
         for l in s.layers.iter().filter(|l| !l.skipped.is_empty()) {
-            info.push_str(&format!("\n{}: {} mod(s) skipped by the last run", l.name, l.skipped.len()));
+            info = info.push(notice(
+                format!("{}: {} mod(s) skipped by the last run", l.name, l.skipped.len()),
+                style::WARNING,
+            ));
         }
 
-        let header = row![
-            text("Layer").width(Fill),
-            text("Installed").width(110),
-            text("Latest").width(70),
-            text("Mods").width(60),
-            text("Update?").width(70),
-        ]
-        .spacing(8)
-        .padding([0, 10]);
-        let mut table = Column::new().spacing(2).push(header).push(rule::horizontal(1));
-        for (i, l) in s.layers.iter().enumerate() {
-            let installed = format!("{}{}", l.revision, if l.is_base { " (base)" } else { "" });
-            let latest = l.latest_revision_number.map_or("?".into(), |v| v.to_string());
-            let cells = row![
-                text(format!("{} ({})", l.name, l.slug)).width(Fill),
-                text(installed).width(110),
-                text(latest).width(70),
-                text(l.mod_count.to_string()).width(60),
-                text(if l.update_available { "yes" } else { "" }).width(70),
+        let head = |t: &'static str| text(t).size(11).font(style::BOLD).style(style::muted);
+        let mut table = Column::new().spacing(4).push(
+            row![
+                head("LAYER").width(Fill),
+                head("INSTALLED").width(100),
+                head("LATEST").width(70),
+                head("MODS").width(60),
+                head("STATUS").width(130),
             ]
-            .spacing(8);
-            let style = if m.selected == Some(i) { button::primary } else { button::text };
-            table = table.push(button(cells).style(style).width(Fill).on_press(Message::SelectLayer(i)));
+            .spacing(8)
+            .padding([0, 12]),
+        );
+        for (i, l) in s.layers.iter().enumerate() {
+            let mut name = row![column![text(l.name.as_str()).size(14), text(l.slug.as_str()).size(11).style(style::muted)].spacing(1)]
+                .spacing(8)
+                .align_y(Center);
+            if l.is_base {
+                name = name.push(container(text("base").size(11)).padding([2, 8]).style(style::chip));
+            }
+            let latest = l.latest_revision_number.map_or("?".into(), |v| v.to_string());
+            let status: Element<'_, Message> = if l.update_available {
+                text("Update available").size(13).style(style::accent).into()
+            } else if l.latest_revision_number.is_some() {
+                text("Up to date").size(13).style(style::muted).into()
+            } else {
+                text("").into()
+            };
+            let cells = row![
+                name.width(Fill),
+                text(l.revision.to_string()).size(14).width(100),
+                text(latest).size(14).width(70),
+                text(l.mod_count.to_string()).size(14).width(60),
+                container(status).width(130),
+            ]
+            .spacing(8)
+            .align_y(Center);
+            table = table.push(
+                button(cells)
+                    .padding([8, 12])
+                    .style(style::button_row(m.selected == Some(i)))
+                    .width(Fill)
+                    .on_press(Message::SelectLayer(i)),
+            );
         }
 
         let actions = row![
-            button("Add collection...").on_press_maybe(idle(Message::ShowAdd(!m.add_open))),
-            button("Remove selected layer")
-                .style(button::secondary)
-                .on_press_maybe(idle(Message::RemoveLayer)),
-            button("Update selected layer to latest")
-                .style(button::secondary)
-                .on_press_maybe(idle(Message::UpdateLayer)),
-            button("Install more tools...")
-                .style(button::secondary)
-                .on_press_maybe(idle(Message::ShowTools(!m.tools_open))),
-            button("Export to Wabbajack")
-                .style(button::secondary)
-                .on_press_maybe(idle(Message::ExportWabbajack)),
-            button("Remove instance...").style(button::danger).on_press_maybe(idle(Message::RemoveInstance)),
-            button("Cancel")
-                .style(button::secondary)
-                .on_press_maybe(busy.then_some(Message::CancelOperation)),
+            primary("Add collection...").on_press_maybe(idle(Message::ShowAdd(!m.add_open))),
+            secondary("Update to latest").on_press_maybe(idle(Message::UpdateLayer)),
+            secondary("Remove layer").on_press_maybe(idle(Message::RemoveLayer)),
+            secondary("Install tools...").on_press_maybe(idle(Message::ShowTools(!m.tools_open))),
+            secondary("Export to Wabbajack").on_press_maybe(idle(Message::ExportWabbajack)),
         ]
-        .spacing(6)
-        .wrap();
+        .spacing(8)
+        .align_y(Center);
 
-        let mut inner = column![text(info), table, actions].spacing(8);
+        col = col.push(card(column![info, rule::horizontal(1), table, actions.wrap()].spacing(16)));
         if m.add_open {
-            inner = inner.push(
-                container(
-                    column![
-                        text("Collection URL (an add-on that assumes the base is installed):"),
-                        row![
-                            text_input("https://www.nexusmods.com/games/.../collections/...", &m.add_url)
-                                .on_input(Message::AddUrl)
-                                .on_submit(Message::AddConfirm),
-                            button("Add").on_press_maybe((!m.add_url.trim().is_empty() && !busy).then_some(Message::AddConfirm)),
-                            button("Cancel").style(button::secondary).on_press(Message::ShowAdd(false)),
-                        ]
-                        .spacing(8),
+            col = col.push(section(
+                "Add a collection",
+                column![
+                    hint("An add-on collection that assumes the base is installed."),
+                    row![
+                        input("https://www.nexusmods.com/games/.../collections/...", &m.add_url)
+                            .on_input(Message::AddUrl)
+                            .on_submit(Message::AddConfirm),
+                        primary("Add").on_press_maybe((!m.add_url.trim().is_empty() && !busy).then_some(Message::AddConfirm)),
+                        ghost("Cancel").on_press(Message::ShowAdd(false)),
                     ]
-                    .spacing(6),
-                )
-                .padding(10)
-                .style(container::bordered_box),
-            );
+                    .spacing(10)
+                    .align_y(Center),
+                ]
+                .spacing(10),
+            ));
         }
         if m.tools_open {
-            let mut list = Column::new().spacing(4);
+            let mut list = Column::new().spacing(10);
             for (group, entries) in &m.tool_groups {
-                list = list.push(text(capitalize(group)).size(15));
+                list = list.push(label_owned(capitalize(group).to_uppercase()));
                 for t in entries {
                     let checked = m.tools_checked.get(&t.id).copied().unwrap_or(false);
-                    let cb = checkbox(checked).label(format!("{} ({})", t.name, t.status));
+                    let cb = checkbox(checked).label(t.name.clone()).text_size(14);
                     let id = t.id.clone();
-                    list = list.push(if t.disabled || t.status == "installed" {
+                    let cb = if t.disabled || t.status == "installed" {
                         cb
                     } else {
                         cb.on_toggle(move |on| Message::ManageTool(id.clone(), on))
-                    });
+                    };
+                    let st = text(t.status.clone()).size(12);
+                    let st = if t.status == "installed" {
+                        st.style(style::success)
+                    } else {
+                        st.style(style::muted)
+                    };
+                    list = list.push(row![cb, space().width(Fill), st].align_y(Center));
                 }
             }
-            inner = inner.push(
-                container(
-                    column![
-                        scrollable(list).height(220),
-                        row![
-                            button("Install").on_press_maybe((!busy).then_some(Message::ToolsConfirm)),
-                            button("Cancel").style(button::secondary).on_press(Message::ShowTools(false)),
-                        ]
-                        .spacing(8),
+            col = col.push(section(
+                "Install more tools",
+                column![
+                    scrollable(list).height(220).direction(style::scrollbar(8.0)).style(style::scroll),
+                    row![
+                        space().width(Fill),
+                        ghost("Cancel").on_press(Message::ShowTools(false)),
+                        primary("Install").on_press_maybe((!busy).then_some(Message::ToolsConfirm)),
                     ]
-                    .spacing(8),
-                )
-                .padding(10)
-                .style(container::bordered_box),
-            );
+                    .spacing(10),
+                ]
+                .spacing(12),
+            ));
         }
         if m.ran {
-            inner = inner.push(container(m.panel.view()).height(Fill));
+            col = col.push(container(m.panel.view()).height(Length::Fixed(380.0)));
         }
-        col.push(inner.height(Fill)).height(Fill).into()
+        scroll(col).into()
     }
 }
 
-fn section<'a>(title: &'static str, body: Column<'a, Message>) -> iced::widget::Container<'a, Message> {
-    container(column![text(title).size(16), body].spacing(6))
-        .padding(10)
+// ------------------------------------------------------------------ view helpers
+
+/// The widest the page content grows; wider windows get margins instead.
+const CONTENT_WIDTH: f32 = 920.0;
+
+/// Lines a note up under a checkbox label.
+const INDENT: iced::Padding = iced::Padding {
+    top: 0.0,
+    right: 0.0,
+    bottom: 0.0,
+    left: 28.0,
+};
+
+/// A page body that scrolls, with its scrollbar in the margin beside the cards.
+fn scroll<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Scrollable<'a, Message> {
+    scrollable(content).direction(style::scrollbar(10.0)).style(style::scroll).height(Fill)
+}
+
+fn page_title<'a>(title: &'a str, subtitle: &'a str) -> Column<'a, Message> {
+    column![text(title).size(26).font(style::BOLD), text(subtitle).size(14).style(style::muted)]
+        .spacing(4)
         .width(Fill)
-        .style(container::bordered_box)
+}
+
+fn card<'a>(content: impl Into<Element<'a, Message>>) -> Container<'a, Message> {
+    container(content).padding(20).width(Fill).style(style::card)
+}
+
+fn section<'a>(title: &'static str, body: Column<'a, Message>) -> Container<'a, Message> {
+    card(column![text(title).size(15).font(style::BOLD), body].spacing(14))
+}
+
+fn section_owned<'a>(title: String, body: Column<'a, Message>) -> Container<'a, Message> {
+    card(column![text(title).size(15).font(style::BOLD), body].spacing(14))
+}
+
+/// A small upper-case field label.
+fn label<'a>(t: &'static str) -> Text<'a> {
+    text(t).size(11).font(style::BOLD).style(style::muted)
+}
+
+fn label_owned<'a>(t: String) -> Text<'a> {
+    text(t).size(11).font(style::BOLD).style(style::muted)
+}
+
+fn hint<'a>(t: impl text::IntoFragment<'a>) -> Text<'a> {
+    text(t).size(13).style(style::muted)
+}
+
+fn notice<'a>(t: String, tone: iced::Color) -> Container<'a, Message> {
+    container(text(t).size(13)).padding([10, 14]).width(Fill).style(style::notice(tone))
+}
+
+fn stat_block<'a>(name: &'static str, value: String) -> Column<'a, Message> {
+    column![label(name), text(value).size(16).font(style::BOLD)].spacing(4)
+}
+
+fn input<'a>(placeholder: &str, value: &str) -> TextInput<'a, Message> {
+    text_input(placeholder, value).size(14).padding([9, 12]).style(style::input)
+}
+
+fn primary<'a>(t: &'a str) -> Button<'a, Message> {
+    button(text(t).size(14)).padding([9, 18]).style(style::button_primary)
+}
+
+fn secondary<'a>(t: &'a str) -> Button<'a, Message> {
+    button(text(t).size(14)).padding([9, 16]).style(style::button_secondary)
+}
+
+fn ghost<'a>(t: &'a str) -> Button<'a, Message> {
+    button(text(t).size(14)).padding([9, 14]).style(style::button_ghost)
+}
+
+fn danger<'a>(t: &'a str) -> Button<'a, Message> {
+    button(text(t).size(14)).padding([9, 16]).style(style::button_danger)
 }
 
 fn capitalize(s: &str) -> String {
