@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for the c2mo2-gui release build.
+
+  Paste this into the SignPath project (Artifact configurations -> add, slug `c2mo2-gui`);
+  it is not read by anything in this repository. release.yml copies the two release
+  executables into `dist/c2mo2-gui/` and uploads that folder with actions/upload-artifact,
+  which always wraps it in a zip, so the root element has to be <zip-file> and paths are
+  relative to that folder.
+
+  Both executables are built from this repository's source (statically linked Rust; there
+  are no third-party DLLs beside them), so both are signed.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="c2mo2-gui.exe">
+      <authenticode-sign/>
+    </pe-file>
+    <pe-file path="c2mo2.exe">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

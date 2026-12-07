@@ -1,0 +1,15 @@
+.env
+work/
+*.7z
+*.zip
+tools/
+
+# any .env variant except the committed template
+.env*
+!.env.example
+
+# Release staging
+dist/
+
+# Rust
+target/

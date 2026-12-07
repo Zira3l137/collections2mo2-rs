@@ -1,0 +1,866 @@
+//! Download the mods referenced by a collection manifest.
+//!
+//! Streams each Nexus-pinned file and each `source.type == "direct"` file into the
+//! downloads folder, hashing MD5 *while* streaming (one pass over the bytes), verifies it
+//! against the manifest, and writes an MO2/Wabbajack-compatible `.meta` sidecar plus a
+//! `downloads.json` summary. An interrupted `.part` file is resumed with an HTTP range
+//! request instead of starting over.
+//!
+//! `source.type == "bundle"` needs no network: the curator packed the mod into the
+//! collection archive, which `fetch` already unpacked; a folder is zipped and a file is
+//! copied into the downloads folder so downstream stages always see an archive.
+//! Other source types (`browse`, `manual`, ...) are recorded as `unsupported`.
+
+use std::fs;
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use md5::{Digest, Md5};
+use parking_lot::Mutex;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::manifest::{load_manifest, InstallMode, Mod};
+use crate::nexus::{NexusClient, NexusError};
+use crate::reporter::{Bytes, Reporter};
+use crate::util::{fmt_bytes, md5_file, replace_file, write_json, Ini, IO_CHUNK};
+
+const CHECKPOINT_EVERY: usize = 10;
+const DIRECT_MAX_RETRIES: u32 = 3;
+/// Where `fetch` leaves the collection archive's bundled mods, next to collection.json.
+pub const BUNDLED_DIR: &str = "bundled";
+/// Source types this stage turns into an archive on disk.
+pub const SUPPORTED_SOURCE_TYPES: [&str; 3] = ["nexus", "direct", "bundle"];
+const REPORT_EVERY: u64 = 2 << 20;
+
+/// Nexus domain -> MO2 short game name.
+pub const MO2_GAME_NAMES: [(&str, &str); 13] = [
+    ("skyrimspecialedition", "SkyrimSE"),
+    ("skyrim", "Skyrim"),
+    ("skyrimvr", "SkyrimVR"),
+    ("fallout4", "Fallout4"),
+    ("fallout4vr", "Fallout4VR"),
+    ("newvegas", "FalloutNV"),
+    ("falloutnv", "FalloutNV"),
+    ("fallout3", "Fallout3"),
+    ("oblivion", "Oblivion"),
+    ("morrowind", "Morrowind"),
+    ("starfield", "Starfield"),
+    ("enderal", "Enderal"),
+    ("enderalspecialedition", "EnderalSE"),
+];
+
+pub fn mo2_game_name(domain: &str) -> Result<&'static str, NexusError> {
+    MO2_GAME_NAMES.iter().find(|(d, _)| *d == domain).map(|(_, n)| *n).ok_or_else(|| {
+        let mut all: Vec<&str> = MO2_GAME_NAMES.iter().map(|(d, _)| *d).collect();
+        all.sort_unstable();
+        NexusError::Api(format!(
+            "unknown Nexus domain {}; this game is not supported yet (supported domains: {}). \
+             Please open an issue at https://github.com/spooknik/collections2mo2/issues",
+            crate::util::py_repr(domain),
+            all.join(", ")
+        ))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadStatus {
+    Ok,
+    Skipped,
+    Md5Mismatch,
+    #[default]
+    Error,
+    Unsupported,
+}
+
+impl DownloadStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Skipped => "skip",
+            Self::Md5Mismatch => "MISMATCH",
+            Self::Error => "ERROR",
+            Self::Unsupported => "unsupported",
+        }
+    }
+    pub fn is_present(self) -> bool {
+        matches!(self, Self::Ok | Self::Skipped)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DownloadEntry {
+    pub name: String,
+    pub mod_id: Option<i64>,
+    pub file_id: Option<i64>,
+    pub tag: Option<String>,
+    pub md5: Option<String>,
+    pub update_policy: Option<String>,
+    pub install_mode: InstallMode,
+    pub optional: bool,
+    pub phase: i64,
+    pub mod_type: String,
+    pub file_name: Option<String>,
+    pub path: Option<String>,
+    pub size: Option<u64>,
+    pub status: DownloadStatus,
+    pub error: Option<String>,
+    pub source_type: String,
+    pub url: Option<String>,
+}
+
+impl Default for DownloadEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            mod_id: None,
+            file_id: None,
+            tag: None,
+            md5: None,
+            update_policy: None,
+            install_mode: InstallMode::Fresh,
+            optional: false,
+            phase: 0,
+            mod_type: String::new(),
+            file_name: None,
+            path: None,
+            size: None,
+            status: DownloadStatus::Error,
+            error: None,
+            source_type: "nexus".into(),
+            url: None,
+        }
+    }
+}
+
+impl DownloadEntry {
+    pub fn for_mod(m: &Mod) -> Self {
+        Self {
+            name: m.name.clone(),
+            tag: m.source.tag.clone(),
+            md5: m.source.md5.clone(),
+            update_policy: m.source.update_policy.clone(),
+            install_mode: m.install_mode(),
+            optional: m.optional,
+            phase: m.phase,
+            mod_type: m.details.kind.clone(),
+            source_type: if m.source.kind.is_empty() { "unknown".into() } else { m.source.kind.clone() },
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunState {
+    pub manifest: String,
+    pub domain: String,
+    pub game_name: String,
+    pub entries: Vec<DownloadEntry>,
+}
+
+/// Thread-safe byte counter shared by download workers, reporting at most every ~2 MiB.
+struct ByteTracker<'a> {
+    rep: &'a dyn Reporter,
+    total_files: usize,
+    total_bytes: Option<u64>,
+    done_files: AtomicUsize,
+    bytes_done: AtomicU64,
+    last_reported: AtomicU64,
+}
+
+impl ByteTracker<'_> {
+    fn add_bytes(&self, n: u64, label: &str) {
+        let now = self.bytes_done.fetch_add(n, Ordering::Relaxed) + n;
+        let last = self.last_reported.load(Ordering::Relaxed);
+        if now - last.min(now) >= REPORT_EVERY && self.last_reported.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            self.rep.progress(
+                self.done_files.load(Ordering::Relaxed),
+                Some(self.total_files),
+                label,
+                Some(Bytes {
+                    done: now,
+                    total: self.total_bytes,
+                }),
+            );
+        }
+    }
+
+    fn file_done(&self, label: &str, extra_bytes: u64) -> usize {
+        let done = self.done_files.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = self.bytes_done.fetch_add(extra_bytes, Ordering::Relaxed) + extra_bytes;
+        self.last_reported.store(bytes, Ordering::Relaxed);
+        self.rep.progress(
+            done,
+            Some(self.total_files),
+            label,
+            Some(Bytes {
+                done: bytes,
+                total: self.total_bytes,
+            }),
+        );
+        done
+    }
+}
+
+/// Fields of an MO2 `.meta` sidecar.
+pub struct MetaFields<'a> {
+    pub game_name: &'a str,
+    pub mod_id: i64,
+    pub file_id: i64,
+    pub name: &'a str,
+    pub mod_name: &'a str,
+    pub version: &'a str,
+    pub file_category: &'a str,
+    pub direct_url: Option<&'a str>,
+    pub repository: &'a str,
+}
+
+/// Write an MO2-compatible `.meta` sidecar next to an archive.
+pub fn write_meta(meta_path: &Path, f: &MetaFields) -> Result<()> {
+    let mut ini = Ini::default();
+    let s = "General";
+    ini.set(s, "gameName", f.game_name);
+    ini.set(s, "modID", f.mod_id.to_string());
+    ini.set(s, "fileID", f.file_id.to_string());
+    ini.set(s, "url", f.direct_url.unwrap_or(""));
+    ini.set(s, "name", f.name);
+    ini.set(s, "description", "");
+    ini.set(s, "modName", f.mod_name);
+    ini.set(s, "version", f.version);
+    ini.set(s, "newestVersion", "");
+    ini.set(s, "fileCategory", f.file_category);
+    ini.set(s, "category", "");
+    ini.set(s, "repository", f.repository);
+    ini.set(s, "installed", "false");
+    ini.set(s, "uninstalled", "false");
+    ini.set(s, "paused", "false");
+    ini.set(s, "removed", "false");
+    if let Some(url) = f.direct_url {
+        ini.set(s, "directURL", url);
+    }
+    ini.write(meta_path)
+}
+
+fn meta_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".meta");
+    dest.with_file_name(name)
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+fn json_str(v: &Value, k: &str) -> String {
+    match v.get(k) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn write_meta_nexus(m: &Mod, info: &Value, dest: &Path, game_name: &str, mod_id: i64, file_id: i64) -> Result<()> {
+    let version = [m.version.clone(), json_str(info, "version"), json_str(info, "mod_version")]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    let name = Some(json_str(info, "name")).filter(|s| !s.is_empty()).unwrap_or_else(|| m.name.clone());
+    let category = json_str(info, "category_id");
+    write_meta(
+        &meta_path(dest),
+        &MetaFields {
+            game_name,
+            mod_id,
+            file_id,
+            name: &name,
+            mod_name: &m.name,
+            version: &version,
+            file_category: if category == "0" { "" } else { &category },
+            direct_url: None,
+            repository: "Nexus",
+        },
+    )
+}
+
+/// Stream `url` into `dest`'s `.part` file, resuming a previous partial download with a
+/// range request when possible, and return the MD5 of the complete file.
+fn stream_to_part(http: &reqwest::blocking::Client, url: &str, dest: &Path, tracker: Option<&ByteTracker>, label: &str) -> Result<String> {
+    let part = part_path(dest);
+    let mut hasher = Md5::new();
+    let mut resume_from = 0u64;
+    if let Ok(meta) = fs::metadata(&part) {
+        if meta.len() > 0 {
+            // Re-hash what is already there so the final digest covers the whole file.
+            let mut f = fs::File::open(&part)?;
+            let mut buf = vec![0u8; IO_CHUNK];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            resume_from = meta.len();
+        }
+    }
+    let mut req = http.get(url);
+    if resume_from > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+    }
+    let mut resp = req.send()?.error_for_status()?;
+    let mut file = if resume_from > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        if let Some(t) = tracker {
+            t.add_bytes(resume_from, label);
+        }
+        let mut f = fs::OpenOptions::new().write(true).open(&part)?;
+        f.seek(io::SeekFrom::End(0))?;
+        f
+    } else {
+        hasher = Md5::new();
+        fs::File::create(&part)?
+    };
+    let mut out = io::BufWriter::with_capacity(IO_CHUNK, &mut file);
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = resp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        if let Some(t) = tracker {
+            t.add_bytes(n as u64, label);
+        }
+    }
+    out.flush()?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// MD5-verify the finished `.part` and rename it into place (or aside as `.md5mismatch`).
+fn finalize(dest: &Path, file_name: &str, out_dir: &Path, expected: Option<&str>, actual: &str, entry: &mut DownloadEntry) {
+    let part = part_path(dest);
+    let size = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    entry.size = Some(size);
+    if let Some(expected) = expected.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case(actual)) {
+        let bad = out_dir.join(format!("{file_name}.md5mismatch"));
+        entry.status = DownloadStatus::Md5Mismatch;
+        match replace_file(&part, &bad) {
+            Ok(()) => {
+                entry.error = Some(format!("md5 mismatch: expected {expected}, got {actual}"));
+                entry.path = Some(bad.to_string_lossy().into_owned());
+            }
+            Err(e) => {
+                entry.error = Some(format!("md5 mismatch (expected {expected}, got {actual}); also failed to rename bad file: {e}"));
+            }
+        }
+        return;
+    }
+    match replace_file(&part, dest) {
+        Ok(()) => entry.status = DownloadStatus::Ok,
+        Err(e) => entry.error = Some(format!("could not move finished download into place: {e}")),
+    }
+}
+
+/// True when `dest` exists and hashes to `expected`.
+fn already_downloaded(dest: &Path, expected: Option<&str>, entry: &mut DownloadEntry) -> bool {
+    let Some(expected) = expected.filter(|e| !e.is_empty()) else { return false };
+    if !dest.is_file() {
+        return false;
+    }
+    match md5_file(dest) {
+        Ok(h) if h.eq_ignore_ascii_case(expected) => {
+            entry.status = DownloadStatus::Skipped;
+            entry.size = fs::metadata(dest).ok().map(|m| m.len());
+            true
+        }
+        Ok(_) => false,
+        Err(e) => {
+            entry.error = Some(format!("could not hash existing file: {e}"));
+            false
+        }
+    }
+}
+
+struct Ctx<'a> {
+    client: &'a NexusClient,
+    out_dir: &'a Path,
+    domain: &'a str,
+    game_name: &'a str,
+    bundle_dir: Option<&'a Path>,
+    tracker: Option<&'a ByteTracker<'a>>,
+}
+
+fn download_nexus(ctx: &Ctx, m: &Mod) -> DownloadEntry {
+    let mut entry = DownloadEntry::for_mod(m);
+    entry.source_type = "nexus".into();
+    let (Some(mod_id), Some(file_id)) = (m.source.mod_id, m.source.file_id) else {
+        entry.error = Some("file info failed: manifest entry has no modId/fileId".into());
+        return entry;
+    };
+    entry.mod_id = Some(mod_id);
+    entry.file_id = Some(file_id);
+    let info = match ctx.client.mod_file_info(ctx.domain, mod_id, file_id) {
+        Ok(i) => i,
+        Err(e) => {
+            entry.error = Some(format!("file info failed: {e}"));
+            return entry;
+        }
+    };
+    let file_name = [json_str(&info, "file_name"), m.source.logical_filename.clone().unwrap_or_default()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{mod_id}_{file_id}.bin"));
+    let dest = ctx.out_dir.join(&file_name);
+    entry.file_name = Some(file_name.clone());
+    entry.path = Some(dest.to_string_lossy().into_owned());
+    let expected = m.source.md5.as_deref();
+    if already_downloaded(&dest, expected, &mut entry) {
+        let _ = write_meta_nexus(m, &info, &dest, ctx.game_name, mod_id, file_id);
+        return entry;
+    }
+    let url = match ctx.client.mod_file_download_url(ctx.domain, mod_id, file_id) {
+        Ok(u) => u,
+        Err(e) => {
+            entry.error = Some(format!("download link failed: {e}"));
+            return entry;
+        }
+    };
+    let _ = fs::create_dir_all(ctx.out_dir);
+    match stream_to_part(&ctx.client.download_http(), &url, &dest, ctx.tracker, &file_name) {
+        Ok(actual) => {
+            finalize(&dest, &file_name, ctx.out_dir, expected, &actual, &mut entry);
+            if entry.status == DownloadStatus::Ok {
+                let _ = write_meta_nexus(m, &info, &dest, ctx.game_name, mod_id, file_id);
+            }
+        }
+        Err(e) => {
+            // Keep the .part: a later run resumes it with a range request.
+            entry.error = Some(format!("download failed: {e:#}"));
+        }
+    }
+    entry
+}
+
+/// URL path basename (decoded); else `logicalFilename`; else the mod name if it has an
+/// extension.
+pub fn direct_file_name(url: &str, m: &Mod) -> Option<String> {
+    let base = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)))
+        .map(|s| percent_encoding::percent_decode_str(&s).decode_utf8_lossy().into_owned())
+        .unwrap_or_default();
+    if !base.is_empty() {
+        return Some(base);
+    }
+    if let Some(l) = m.source.logical_filename.clone().filter(|s| !s.is_empty()) {
+        return Some(l);
+    }
+    Path::new(&m.name).extension().is_some().then(|| m.name.clone())
+}
+
+fn download_direct(ctx: &Ctx, m: &Mod) -> DownloadEntry {
+    let mut entry = DownloadEntry::for_mod(m);
+    entry.source_type = "direct".into();
+    let url = m.source.url.clone().unwrap_or_default();
+    entry.url = Some(url.clone()).filter(|u| !u.is_empty());
+    if url.is_empty() {
+        entry.error = Some("direct source has no url".into());
+        return entry;
+    }
+    let Some(file_name) = direct_file_name(&url, m) else {
+        entry.error = Some("could not determine a file name for direct download".into());
+        return entry;
+    };
+    let dest = ctx.out_dir.join(&file_name);
+    entry.file_name = Some(file_name.clone());
+    entry.path = Some(dest.to_string_lossy().into_owned());
+    let expected = m.source.md5.as_deref();
+    let write = |dest: &Path| {
+        write_meta(
+            &meta_path(dest),
+            &MetaFields {
+                game_name: ctx.game_name,
+                mod_id: 0,
+                file_id: 0,
+                name: &m.name,
+                mod_name: &m.name,
+                version: &m.version,
+                file_category: "",
+                direct_url: Some(&url),
+                repository: "",
+            },
+        )
+    };
+    if already_downloaded(&dest, expected, &mut entry) {
+        let _ = write(&dest);
+        return entry;
+    }
+    let _ = fs::create_dir_all(ctx.out_dir);
+    let http = ctx.client.download_http();
+    let mut last_err = None;
+    for attempt in 1..=DIRECT_MAX_RETRIES + 1 {
+        match stream_to_part(&http, &url, &dest, ctx.tracker, &file_name) {
+            Ok(actual) => {
+                last_err = None;
+                finalize(&dest, &file_name, ctx.out_dir, expected, &actual, &mut entry);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt <= DIRECT_MAX_RETRIES {
+                    std::thread::sleep(Duration::from_secs(1 << attempt));
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        entry.error = Some(format!("download failed: {e:#}"));
+        return entry;
+    }
+    if entry.status == DownloadStatus::Ok {
+        let _ = write(&dest);
+    }
+    entry
+}
+
+/// Locate a bundle mod's content inside the unpacked collection archive.
+pub fn bundled_source(bundle_dir: &Path, m: &Mod) -> Option<PathBuf> {
+    if !bundle_dir.is_dir() {
+        return None;
+    }
+    for name in [&m.source.file_expression, &m.source.logical_filename].into_iter().flatten() {
+        if name.is_empty() {
+            continue;
+        }
+        let c = bundle_dir.join(name);
+        if c.exists() {
+            return Some(c);
+        }
+    }
+    let logical = m.source.logical_filename.clone().unwrap_or_default();
+    let stem = Path::new(&logical)
+        .file_stem()
+        .map(|s| s.to_string_lossy().trim().to_lowercase())
+        .unwrap_or_default();
+    if stem.is_empty() {
+        return None;
+    }
+    let mut children: Vec<PathBuf> = fs::read_dir(bundle_dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    children.sort();
+    children
+        .into_iter()
+        .find(|c| c.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&stem)))
+}
+
+fn bundle_archive_name(m: &Mod) -> String {
+    let raw = [&m.source.logical_filename, &m.source.file_expression]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| m.name.clone());
+    let stem = Path::new(&raw).file_stem().map(|s| s.to_string_lossy().trim().to_string()).unwrap_or_default();
+    format!("Bundled - {}.zip", if stem.is_empty() { "bundled mod".to_string() } else { stem })
+}
+
+/// Zip `folder`'s *contents* (no wrapper folder) into `dest`, deflated, in sorted order
+/// so the same tree always produces the same archive; via a `.part` file.
+pub fn zip_folder(folder: &Path, dest: &Path) -> Result<()> {
+    let tmp = part_path(dest);
+    if let Some(p) = dest.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let mut files = crate::util::list_files_rel(folder);
+    files.sort_by_key(|p| p.to_lowercase());
+    let res = (|| -> Result<()> {
+        let mut z = zip::ZipWriter::new(io::BufWriter::new(fs::File::create(&tmp)?));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true);
+        for rel in &files {
+            z.start_file(rel.as_str(), opts)?;
+            io::copy(&mut fs::File::open(folder.join(rel))?, &mut z)?;
+        }
+        z.finish()?.flush()?;
+        replace_file(&tmp, dest)?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp);
+    res
+}
+
+fn download_bundle(ctx: &Ctx, m: &Mod) -> DownloadEntry {
+    let mut entry = DownloadEntry::for_mod(m);
+    entry.source_type = "bundle".into();
+    entry.md5 = None;
+    let expression = [&m.source.file_expression, &m.source.logical_filename]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| m.name.clone());
+    let Some(located) = ctx.bundle_dir.and_then(|d| bundled_source(d, m)) else {
+        entry.status = DownloadStatus::Unsupported;
+        entry.error = Some(format!("bundled file not found in collection archive: {expression}"));
+        return entry;
+    };
+    let _ = fs::create_dir_all(ctx.out_dir);
+    let lname = located.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (dest, already) = if located.is_dir() {
+        let dest = ctx.out_dir.join(bundle_archive_name(m));
+        let already = dest.exists();
+        if !already {
+            if let Err(e) = zip_folder(&located, &dest) {
+                entry.error = Some(format!("could not pack bundled folder {}: {e}", crate::util::py_repr(&lname)));
+                return entry;
+            }
+        }
+        (dest, already)
+    } else {
+        let dest = ctx.out_dir.join(&lname);
+        let src_len = fs::metadata(&located).map(|m| m.len()).ok();
+        let already = dest.exists() && fs::metadata(&dest).map(|m| m.len()).ok() == src_len;
+        if !already {
+            if let Err(e) = fs::copy(&located, &dest) {
+                entry.error = Some(format!("could not copy bundled file {}: {e}", crate::util::py_repr(&lname)));
+                return entry;
+            }
+        }
+        (dest, already)
+    };
+    entry.file_name = dest.file_name().map(|n| n.to_string_lossy().into_owned());
+    entry.path = Some(dest.to_string_lossy().into_owned());
+    match md5_file(&dest) {
+        Ok(h) => entry.md5 = Some(h),
+        Err(e) => {
+            entry.error = Some(format!("could not hash bundled archive: {e}"));
+            return entry;
+        }
+    }
+    entry.size = fs::metadata(&dest).ok().map(|m| m.len());
+    entry.status = if already { DownloadStatus::Skipped } else { DownloadStatus::Ok };
+    let _ = write_meta(
+        &meta_path(&dest),
+        &MetaFields {
+            game_name: ctx.game_name,
+            mod_id: 0,
+            file_id: 0,
+            name: &m.name,
+            mod_name: &m.name,
+            version: &m.version,
+            file_category: "",
+            direct_url: None,
+            repository: "",
+        },
+    );
+    if !already {
+        if let Some(t) = ctx.tracker {
+            t.add_bytes(entry.size.unwrap_or(0), entry.file_name.as_deref().unwrap_or(""));
+        }
+    }
+    entry
+}
+
+fn unsupported_entry(m: &Mod) -> DownloadEntry {
+    let mut entry = DownloadEntry::for_mod(m);
+    let instructions = m
+        .source
+        .instructions
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| m.instructions.clone());
+    let instructions = instructions.trim();
+    entry.url = m.source.url.clone();
+    entry.status = DownloadStatus::Unsupported;
+    entry.error = Some(format!(
+        "source type {} not supported (instructions: {})",
+        crate::util::py_repr(&entry.source_type),
+        if instructions.is_empty() { "none" } else { instructions }
+    ));
+    entry
+}
+
+fn download_mod(ctx: &Ctx, m: &Mod) -> DownloadEntry {
+    match m.source.kind.as_str() {
+        "nexus" => download_nexus(ctx, m),
+        "direct" => download_direct(ctx, m),
+        "bundle" => download_bundle(ctx, m),
+        _ => unsupported_entry(m),
+    }
+}
+
+/// Options for [`run_download`].
+pub struct DownloadOptions<'a> {
+    pub manifest_path: &'a Path,
+    pub out_dir: &'a Path,
+    pub jobs: usize,
+    pub limit: Option<usize>,
+    pub include_optional: bool,
+    pub json_path: Option<&'a Path>,
+    /// Only download mods whose `source.tag` (or name) is in this set.
+    pub only_tags: Option<&'a std::collections::HashSet<String>>,
+}
+
+/// Download every mod of the manifest. Returns the run state and whether every
+/// download is present (no errors, no md5 mismatches).
+pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Reporter) -> Result<(RunState, bool)> {
+    let manifest = load_manifest(opts.manifest_path)?;
+    let Some(domain) = manifest.domain() else {
+        rep.warn("could not determine game domain from manifest");
+        bail!("could not determine game domain from manifest");
+    };
+    let game_name = mo2_game_name(&domain)?;
+    let mut selected: Vec<&Mod> = manifest.mods.iter().filter(|m| opts.include_optional || !m.optional).collect();
+    if let Some(only) = opts.only_tags {
+        selected.retain(|m| only.contains(m.tag_or_name()));
+    }
+    if let Some(limit) = opts.limit {
+        selected.truncate(limit);
+    }
+    let manifest_abs = std::path::absolute(opts.manifest_path)?;
+    let state = RunState {
+        manifest: manifest_abs.to_string_lossy().into_owned(),
+        domain: domain.clone(),
+        game_name: game_name.into(),
+        entries: vec![],
+    };
+    let downloads_json = opts.json_path.map(Path::to_path_buf).unwrap_or_else(|| opts.out_dir.join("downloads.json"));
+    let total = selected.len();
+    if total == 0 {
+        write_json(&downloads_json, &state)?;
+        rep.done("download", "no mods to download");
+        return Ok((state, true));
+    }
+    fs::create_dir_all(opts.out_dir)?;
+    let jobs = if opts.jobs == 0 { 4 } else { opts.jobs };
+    rep.stage("download", Some(total));
+    rep.log(&format!("downloading {total} mod(s) for {game_name} ({domain}) with {jobs} worker(s)"));
+    let expected_bytes: i64 = selected.iter().map(|m| m.source.file_size.unwrap_or(0).max(0)).sum();
+    let tracker = ByteTracker {
+        rep,
+        total_files: total,
+        total_bytes: (expected_bytes > 0).then_some(expected_bytes as u64),
+        done_files: AtomicUsize::new(0),
+        bytes_done: AtomicU64::new(0),
+        last_reported: AtomicU64::new(0),
+    };
+    let bundle_dir = manifest_abs.parent().map(|p| p.join(BUNDLED_DIR));
+    let ctx = Ctx {
+        client,
+        out_dir: opts.out_dir,
+        domain: &domain,
+        game_name,
+        bundle_dir: bundle_dir.as_deref(),
+        tracker: Some(&tracker),
+    };
+    let start = Instant::now();
+    let shared = Mutex::new(state);
+    crate::util::pool(jobs).install(|| {
+        // `try_for_each` stops handing out new mods once the user cancels.
+        let _ = selected.par_iter().with_max_len(1).try_for_each(|m| {
+            if rep.cancelled() {
+                return Err(());
+            }
+            let entry = download_mod(&ctx, m);
+            let size_str = entry.size.filter(|s| *s > 0).map(fmt_bytes).unwrap_or_else(|| "-".into());
+            let mut line = format!("{:<8} {}  {size_str}", entry.status.label(), entry.file_name.as_deref().unwrap_or(&entry.name));
+            if let (Some(err), false) = (&entry.error, entry.status == DownloadStatus::Skipped) {
+                line.push_str(&format!("  ({err})"));
+            }
+            let extra = if entry.status == DownloadStatus::Skipped {
+                entry.size.unwrap_or(0)
+            } else {
+                0
+            };
+            let done = tracker.file_done(&line, extra);
+            let mut st = shared.lock();
+            st.entries.push(entry);
+            if done.is_multiple_of(CHECKPOINT_EVERY) {
+                let _ = write_json(&downloads_json, &*st);
+            }
+            Ok(())
+        });
+    });
+    let mut state = shared.into_inner();
+    if rep.cancelled() {
+        let _ = write_json(&downloads_json, &state);
+        anyhow::bail!("download cancelled");
+    }
+    // Keep manifest order so the file is stable across runs.
+    let order: std::collections::HashMap<(String, String), usize> = manifest
+        .mods
+        .iter()
+        .enumerate()
+        .map(|(i, m)| ((m.source.tag.clone().unwrap_or_default(), m.name.clone()), i))
+        .collect();
+    state
+        .entries
+        .sort_by_key(|e| order.get(&(e.tag.clone().unwrap_or_default(), e.name.clone())).copied().unwrap_or(usize::MAX));
+    write_json(&downloads_json, &state)?;
+    let count = |s: DownloadStatus| state.entries.iter().filter(|e| e.status == s).count();
+    let total_bytes: u64 = state.entries.iter().filter_map(|e| e.size).sum();
+    rep.done(
+        "download",
+        &format!(
+            "done in {:.1}s: ok={} skipped={} md5_mismatch={} error={} unsupported={}  total={}",
+            start.elapsed().as_secs_f64(),
+            count(DownloadStatus::Ok),
+            count(DownloadStatus::Skipped),
+            count(DownloadStatus::Md5Mismatch),
+            count(DownloadStatus::Error),
+            count(DownloadStatus::Unsupported),
+            fmt_bytes(total_bytes)
+        ),
+    );
+    rep.log(&format!("downloads.json: {}", downloads_json.display()));
+    let ok = count(DownloadStatus::Md5Mismatch) == 0 && count(DownloadStatus::Error) == 0;
+    Ok((state, ok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(v: serde_json::Value) -> Mod {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn direct_names() {
+        let x = m(serde_json::json!({"name": "X", "source": {"type": "direct"}}));
+        assert_eq!(direct_file_name("https://e.com/a/My%20File.7z?x=1", &x).as_deref(), Some("My File.7z"));
+        let y = m(serde_json::json!({"name": "thing.zip", "source": {"type": "direct"}}));
+        assert_eq!(direct_file_name("https://e.com/", &y).as_deref(), Some("thing.zip"));
+    }
+
+    #[test]
+    fn bundle_zip_and_locate() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("bundled/Bundled - foo.7z (v)/textures");
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(bundled.join("a.dds"), b"dds").unwrap();
+        let mm = m(serde_json::json!({"name": "Foo", "source": {"type": "bundle", "fileExpression": "Bundled - foo.7z (v)", "logicalFilename": "foo.7z"}}));
+        let src = bundled_source(&dir.path().join("bundled"), &mm).unwrap();
+        assert!(src.is_dir());
+        assert_eq!(bundle_archive_name(&mm), "Bundled - foo.zip");
+        let dest = dir.path().join("dl/Bundled - foo.zip");
+        zip_folder(&src, &dest).unwrap();
+        let entries = crate::sevenzip::list_archive(&dest).unwrap();
+        assert_eq!(entries[0].path, "textures/a.dds");
+    }
+
+    #[test]
+    fn game_names() {
+        assert_eq!(mo2_game_name("newvegas").unwrap(), "FalloutNV");
+        assert!(mo2_game_name("nope").is_err());
+    }
+}

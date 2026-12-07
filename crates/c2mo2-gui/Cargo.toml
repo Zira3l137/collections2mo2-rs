@@ -1,0 +1,32 @@
+[package]
+name = "c2mo2-gui"
+description = "c2mo2 graphical wizard (Iced)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "c2mo2-gui"
+path = "src/main.rs"
+
+[dependencies]
+c2mo2-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+iced = { version = "0.14", features = ["tokio", "image", "advanced"] }
+rfd = "0.15"
+dirs = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+open = "5"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"

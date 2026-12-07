@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/c2mo2-core", "crates/c2mo2-cli", "crates/c2mo2-gui"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/spooknik/collections2mo2"
+rust-version = "1.90"
+
+[workspace.dependencies]
+c2mo2-core = { path = "crates/c2mo2-core" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1.10"
+parking_lot = "0.12"
+regex = "1"
+clap = { version = "4", features = ["derive", "wrap_help"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+opt-level = 3
+
+# Hashing and decompression dominate debug-build run time; optimise deps even in dev.
+[profile.dev.package."*"]
+opt-level = 2
