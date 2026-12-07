@@ -28,6 +28,8 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build and pack
+        env:
+          C2MO2_NEXUS_CLIENT_ID: ${{ vars.C2MO2_NEXUS_CLIENT_ID }}
         run: |
           cargo build --release --locked -p c2mo2-gui -p c2mo2-cli
           name="c2mo2-${GITHUB_REF_NAME}-linux-x64"
@@ -76,6 +78,8 @@ jobs:
       # One self-contained folder: the GUI, the CLI and the licence texts. Both exes carry
       # the icon and version resource from their crates' build.rs.
       - name: Build release executables
+        env:
+          C2MO2_NEXUS_CLIENT_ID: ${{ vars.C2MO2_NEXUS_CLIENT_ID }}
         shell: bash
         run: |
           cargo build --release --locked -p c2mo2-gui -p c2mo2-cli

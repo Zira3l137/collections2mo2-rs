@@ -210,18 +210,17 @@ gitignored. Never print `.env` contents or the API key.
   its `modRules` would be dropped; `update::match_old_mods` already tries `tag` first, but
   a bundle mod whose tag Vortex re-issued reads as removed + added, i.e. a reinstall.
 
-- Sign-in (`oauth.rs`) is OAuth 2.0 PKCE for a public client: no client secret, a
-  loopback callback on `http://127.0.0.1:43119/callback` for the duration of a sign-in,
-  and the token pair stored in the system credential store (the `keyring` crate) under service `collections2mo2`, chunked across
-  several entries (`nexus-oauth`, `nexus-oauth.0`, ...) because Windows Credential
-  Manager caps a single secret at 1280 UTF-16 characters. `BearerAuth` attaches the
-  access token only to api.nexusmods.com requests, never to CDN download URLs, and
-  refreshes it under a lock shared process-wide via `oauth::default_auth()` so parallel
-  download workers don't race a refresh. The JWT's claims are decoded
-  unverified, for display (`whoami`, the GUI's account chip) only - every real request
-  still goes through Nexus and would fail on its own if the token were bad. Every
-  request also carries `Application-Name`/`Application-Version` headers alongside the
-  existing User-Agent, per Nexus's API Acceptable Use Policy.
+- Browser sign-in (`oauth.rs`) uses OAuth 2.0 PKCE and a temporary loopback callback.
+  The credential store keeps OAuth tokens per client ID under service
+  `collections2mo2-rs`. Token refresh uses a process-wide shared lock. Builds without
+  an OAuth client ID can verify and save a pasted personal API key in a separate
+  credential-store entry. An explicit `NEXUS_API_KEY` can override either mode.
+  Both credential
+  types are sent only to the HTTPS Nexus API origin, while archive downloads use a
+  separate credential-free HTTP client.
+- `create` and `add` record chosen optional mods by manifest position in the
+  layer’s `optional-mods.json` before archive downloads. `update` carries matching
+  choices forward as defaults and diffs only the selected mods in each revision.
 
 ## Shared contracts
 

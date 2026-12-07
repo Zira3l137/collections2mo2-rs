@@ -388,7 +388,7 @@ fn count_files(dir: &Path) -> usize {
 pub fn install_one(ctx: &InstallCtx, job: &ModJob) -> InstallEntry {
     let e = &job.entry.fields;
     let m = job.m;
-    let tag = e.tag.clone().unwrap_or_default();
+    let tag = e.tag_or_name().to_owned();
     let mut r = InstallEntry {
         name: if m.name.is_empty() { e.name.clone() } else { m.name.clone() },
         folder: job.folder.clone(),
@@ -709,15 +709,14 @@ pub fn run_install(opts: &InstallOptions, rep: &dyn Reporter) -> Result<(PathBuf
         rep.warn(&format!("manifest not found ({})", manifest_path.display()));
         bail!("manifest not found ({})", manifest_path.display());
     }
-    let manifest: Manifest = load_manifest(&manifest_path)?;
-    let by_tag: HashMap<&str, &Mod> = manifest.mods.iter().map(|m| (m.source.tag.as_deref().unwrap_or(""), m)).collect();
+    let mut manifest: Manifest = load_manifest(&manifest_path)?;
+    // Assign against the complete revision so optional choices cannot rename a mod.
     let folder_names = assign_folder_names(&manifest.mods, opts.taken_folders.as_ref(), &opts.folder_suffix);
-    let order: HashMap<&str, usize> = manifest
-        .mods
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (m.source.tag.as_deref().unwrap_or(""), i))
-        .collect();
+    if let Some(selected) = &downloads.selected_optional {
+        crate::optional_mods::retain_selected(&mut manifest, selected);
+    }
+    let by_tag: HashMap<&str, &Mod> = manifest.mods.iter().map(|m| (m.tag_or_name(), m)).collect();
+    let order: HashMap<&str, usize> = manifest.mods.iter().enumerate().map(|(i, m)| (m.tag_or_name(), i)).collect();
 
     let overrides: HashMap<String, Value> = match &opts.choices_overrides {
         Some(p) => read_json(p)?,
@@ -751,7 +750,7 @@ pub fn run_install(opts: &InstallOptions, rep: &dyn Reporter) -> Result<(PathBuf
 
     let mut todo: Vec<&InspectEntry> = Vec::new();
     for e in &inspect.entries {
-        let tag = e.fields.tag.as_deref().unwrap_or("");
+        let tag = e.fields.tag_or_name();
         if by_tag.contains_key(tag) {
             todo.push(e);
         } else {
@@ -762,13 +761,13 @@ pub fn run_install(opts: &InstallOptions, rep: &dyn Reporter) -> Result<(PathBuf
         todo.retain(|e| e.fields.name.to_lowercase().contains(&needle));
     }
     if let Some(tags) = &opts.only_tags {
-        todo.retain(|e| tags.contains(e.fields.tag.as_deref().unwrap_or("")));
+        todo.retain(|e| tags.contains(e.fields.tag_or_name()));
     }
-    todo.sort_by_key(|e| order.get(e.fields.tag.as_deref().unwrap_or("")).copied().unwrap_or(0));
+    todo.sort_by_key(|e| order.get(e.fields.tag_or_name()).copied().unwrap_or(0));
     let jobs: Vec<ModJob> = todo
         .iter()
         .map(|e| {
-            let tag = e.fields.tag.as_deref().unwrap_or("");
+            let tag = e.fields.tag_or_name();
             let m = by_tag[tag];
             let category = match (&layer_cats, &table) {
                 (Some(l), Some(t)) => l.resolve(m, t),

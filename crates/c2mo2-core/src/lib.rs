@@ -21,6 +21,7 @@ pub mod mo2ini;
 pub mod naming;
 pub mod nexus;
 pub mod oauth;
+pub mod optional_mods;
 pub mod profile;
 pub mod reporter;
 pub mod sevenzip;

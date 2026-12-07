@@ -3,10 +3,10 @@ resolver = "2"
 members = ["crates/c2mo2-core", "crates/c2mo2-cli", "crates/c2mo2-gui"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/spooknik/collections2mo2"
+repository = "https://github.com/Zira3l137/collections2mo2-rs"
 rust-version = "1.90"
 
 [workspace.dependencies]

@@ -22,27 +22,31 @@ its folder pickers and confirmation boxes go through `xdg-desktop-portal` and `z
 (without them those dialogs cannot open), and the engine looks for a
 `7zz`/`7z`/`7za` on `PATH`. Windows needs nothing extra.
 
-Sign in once with `cargo run -p c2mo2-cli -- login` (opens your browser to
-nexusmods.com; same token store as the GUI). `c2mo2 logout` signs out, `c2mo2 whoami`
-prints who you're signed in as. Testing uses the same OAuth sign-in; there is no
-personal-key override. The pre-commit secret check (`scripts/check_secrets.py`) still
-refuses to commit a real key or an `.env` file.
+For personal use and testing before registration, use **Open Nexus Mods API
+Access** in the GUI, copy your Personal API Key, paste it, and click **Connect**.
+The CLI uses the same saved key. For CLI-only testing, set `NEXUS_API_KEY` in
+your environment or in a private `.env` in the working directory. Run
+`cargo run -p c2mo2-cli -- login` to validate the active credential. An explicit
+environment or `.env` key takes precedence.
 
 ### Nexus application registration
 
-Sign-in uses OAuth 2.0 for registered applications
-(https://modding.wiki/en/api/oauth2-guide), not a personal API key. The client id is
-issued by Nexus Mods staff - email community@nexusmods.com with the app name, a short
-description, a logo suitable for a dark background, a link to this repository, and the
-callback URI `http://127.0.0.1:43119/callback`. Until Nexus issues a real id,
-`oauth::CLIENT_ID` is the placeholder `collections2mo2` and Nexus will reject sign-in
-attempts - registration has to land before OAuth sign-in works end to end.
+Public browser sign-in uses OAuth 2.0 with PKCE. Ask Nexus Mods at
+`support@nexusmods.com` to register **collections2mo2-rs** as a public desktop
+client. Include a test build, the repository URL, the app name, description,
+and logo. Request the redirect URI `http://127.0.0.1:43119/callback`. See the
+[Nexus Mods API Acceptable Use Policy](https://help.nexusmods.com/article/114-api-acceptable-use-policy).
 
-Two env vars help test a differently registered client without touching code:
-`C2MO2_NEXUS_CLIENT_ID` overrides the OAuth client id, and `C2MO2_OAUTH_PORT` overrides
-the loopback callback port (default `43119`). Every request to api.nexusmods.com also
-carries `Application-Name: collections2mo2` and `Application-Version: <version>`
-headers, as the policy requires, alongside the existing User-Agent.
+Set `C2MO2_NEXUS_CLIENT_ID` to the issued public client ID at run time in your
+environment or `.env`, or set it at build time to embed it. The release workflow
+reads the GitHub repository variable of the same name for its builds. Set
+`C2MO2_OAUTH_PORT` at run time only if the registered callback uses a different
+port. The GUI offers personal-key sign-in when there is no client ID.
+
+Browser sign-in is shared by the CLI and GUI through the OS credential store.
+`c2mo2 whoami` checks the account. `c2mo2 logout` clears the saved sign-in for
+the active mode. To stop using a key configured outside the GUI, remove
+`NEXUS_API_KEY` and restart the app.
 
 ## Tests
 

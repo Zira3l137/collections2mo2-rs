@@ -269,18 +269,15 @@ want something different.
 
 ## Where is my Nexus sign-in stored, and how do I sign out?
 
-Signing in (`c2mo2 login`, or the GUI's "Sign in with Nexus Mods" button) opens your
-browser on nexusmods.com; after you press Allow, the app receives an OAuth token pair
-and stores it in Windows Credential Manager, via `keyring`, under the service name
-`collections2mo2`. Nothing is ever written to disk in plain text, and no password or API
-key passes through the app. `c2mo2 logout` (or "Sign out" in the GUI) removes it; you can
-also revoke the app's access from your Nexus account's
-[Authorized Applications](https://users.nexusmods.com/oauth/authorized_applications)
-page. `c2mo2 whoami` prints who you're signed in as.
+Browser sign-in stores OAuth tokens in your system credential store under
+`collections2mo2-rs`. Use `c2mo2 logout` or **Sign out** in the GUI to remove
+them. You can also revoke access from your
+[Nexus Mods Authorized Applications page](https://users.nexusmods.com/oauth/authorized_applications).
 
-If you signed in with an older `c2mo2` release that used a personal API key, that key is
-deleted from Credential Manager automatically the first time you sign in or out with this
-version - it's never used again.
+A personal key pasted into the GUI is also saved in the system credential store.
+**Sign out** or `c2mo2 logout` clears it. If the credential store is unavailable,
+the GUI keeps the verified key for the current session. If you set `NEXUS_API_KEY`
+in your environment or `.env`, remove that setting and restart to stop using it.
 
 ## What happens if a collection pins a file that's since been deleted from Nexus?
 
@@ -346,13 +343,11 @@ folder are still found.
 
 ## Why does the app open my browser to sign in?
 
-That's Nexus Mods' own OAuth sign-in flow, not something `c2mo2` runs itself: the app
-opens `nexusmods.com` in your normal browser, you log in and press Allow there (your
-password never touches `c2mo2`), and Nexus redirects the browser to a small listener
-the app starts on `http://127.0.0.1:43119/callback` for the duration of the sign-in,
-which hands the app a token. This replaced pasting a personal API key into the app,
-which Nexus's [API Acceptable Use Policy](https://help.nexusmods.com/article/114-api-acceptable-use-policy)
-does not allow for public applications.
+The app opens Nexus Mods so you can sign in and authorize the registered app
+in your browser. Nexus redirects the browser to a temporary listener at
+`http://127.0.0.1:43119/callback`. The app exchanges the authorization code for
+tokens and validates the account. If the build has no registered client ID, see
+[registration and test sign-in](development.md#nexus-application-registration).
 
 ## The sign-in page says the port is in use
 

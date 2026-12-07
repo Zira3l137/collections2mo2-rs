@@ -1,7 +1,7 @@
 # CLI reference
 
 `c2mo2 --help` lists every subcommand; `c2mo2 <subcommand> --help` prints the options
-below directly from argparse, so this file should never drift far from the real thing.
+below directly from Clap, so this file should never drift far from the real thing.
 Options are grouped the way the commands are meant to be used, not the order they're
 registered in.
 
@@ -33,6 +33,7 @@ c2mo2 create <url> --out OUT --game-path GAME_PATH [options]
 | `--out OUT` | instance directory to create (**required**; keep it short) |
 | `--game-path GAME_PATH` | the game install to build against (**required**) |
 | `--revision REVISION` | revision number (default: latest) |
+| `--optional {ask,all,none}` | choose optional mods for this layer. Default `ask` prompts on a terminal and skips optionals otherwise. Resuming the same revision reuses the saved selection. |
 | `--stock-game` | copy the game into the instance and point MO2 at the copy (Wabbajack's "Stock Game" convention), so nothing ever patches the real install |
 | `--reuse-downloads REUSE_DOWNLOADS` | an existing download store to hardlink/copy archives + `.meta` from first |
 | `--downloads-dir DOWNLOADS_DIR` | keep archives in this folder instead of `<out>/downloads` (e.g. a separate drive); recorded in the instance ledger, so `add`, `update`, `remove`, `tools install`, `build` and `wabbajack` all read it back and take no flag of their own. Re-running `create` on an existing instance without this flag keeps the recorded folder; a different value switches it (with a warning) and re-fetches whatever the new folder is missing. Deleting the instance (GUI "Remove instance...") only removes the instance folder, so a `--downloads-dir` kept elsewhere survives and can be pointed at again with the same flag on a fresh `create` - archives already there are skipped by MD5 |
@@ -66,6 +67,7 @@ c2mo2 add <url> --instance INSTANCE [options]
 | --- | --- |
 | `--instance INSTANCE` | the instance directory to add it to (**required**) |
 | `--revision REVISION` | revision number (default: latest) |
+| `--optional {ask,all,none}` | choose optional mods for this layer. Default `ask` prompts on a terminal and skips optionals otherwise. Resuming the same revision reuses the saved selection. |
 | `--jobs JOBS` | parallel workers per stage (default: 4) |
 | `--game-path GAME_PATH` | the game install to install against (default: the instance ledger's) |
 | `--choices-overrides CHOICES_OVERRIDES` | JSON file of FOMOD choice overrides for fresh-mode FOMODs |
@@ -104,6 +106,7 @@ c2mo2 update --instance INSTANCE [options]
 | `--instance INSTANCE` | the instance directory (**required**) |
 | `--layer LAYER` | the collection slug to update (default: the only layer, if there is one) |
 | `--to TO` | target revision number, or `latest` (default: latest published) |
+| `--optional {ask,all,none}` | choose optional mods for the target revision. Default `ask` preselects matching choices from the installed revision and prompts on a terminal. Without a terminal it uses those choices automatically. |
 | `--dry-run` | print the plan and exit without touching anything |
 | `--yes`, `-y` | apply the plan without asking (required when there is no terminal) |
 | `--jobs JOBS` | parallel workers per stage (default: 4) |

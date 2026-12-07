@@ -4,37 +4,23 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased - 0.3.0
+## Unreleased
 
-### Changed
+- Credit spooknik for the original Python project and report the Rust version from
+  Cargo, aligned with this repository’s `v0.1.0` tag.
+- Let users choose optional collection mods in the GUI and CLI before installation.
+  Save choices for retries and carry matching choices forward during revision updates.
+- Require a registered Nexus OAuth client ID for browser sign-in and let personal
+  or test users paste their Nexus API key into the GUI.
 
-- **Rewritten in Rust.** The engine, the `c2mo2` CLI and the GUI wizard are now native
-  executables (a Cargo workspace under `crates/`: `c2mo2-core`, `c2mo2-cli`,
-  `c2mo2-gui`); there is no Python runtime to install or bundle. Every command, flag,
-  ledger field and on-disk layout is unchanged, so instances built by 0.2.x open, update
-  and export as before.
-- The GUI is built with [Iced](https://iced.rs/) instead of PySide6/Qt. It has the same
-  pages (Sign in, Home, Collection, Location, Tools, Display, Review, Progress, Manage),
-  follows the system light/dark setting, and never blocks while the engine works.
-- More of the pipeline runs in parallel: archive hashing and MD5 verification, archive
-  inspection, extraction and installation, FOMOD evaluation, plugin scans, folder sizing,
-  latest-revision lookups (`status`, the Manage page) and the Wabbajack pre-compile
-  checklist all spread across every core.
-- Zip archives are read and extracted in-process; 7-Zip is only started for `.7z`, `.rar`
-  and unusual zip codecs.
-- Cancelling a run (GUI Cancel button, or closing the window mid-run) is cooperative:
-  the download, inspect, install and Stock Game copy loops stop taking new items, and
-  `create` checks between stages; downloads and installs already in flight finish first.
-  Re-running the same create resumes as before.
-- `c2mo2 status --offline` and an unreachable Nexus now say "not checked (--offline)" or
-  "latest revision unknown" instead of "update available -> None".
-- Releases ship `c2mo2-gui.exe` and `c2mo2.exe` together in the Windows zip, plus a Linux
-  tarball; the wheel and sdist are gone. Building from source needs Rust 1.90 or newer.
+## 0.1.0
 
-### Removed
+First release of the Rust rewrite, with the native CLI, Iced desktop wizard, and
+existing instance format inherited from the Python project.
 
-- The Python package (`src/collections2mo2`), its tests, `pyproject.toml`/`uv.lock`, and
-  the PyInstaller/Nuitka packaging scripts.
+## Original Python project history
+
+The releases below are from [spooknik’s collections2mo2](https://github.com/spooknik/collections2mo2).
 
 ## 0.2.1 (alpha) - 2026-10-04
 

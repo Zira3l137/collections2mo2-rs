@@ -8,10 +8,10 @@ fn main() {
     let version = env!("CARGO_PKG_VERSION");
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../c2mo2-gui/assets/icon.ico")
-        .set("CompanyName", "spooknik")
-        .set("ProductName", "collections2mo2")
+        .set("CompanyName", "Zira3l137")
+        .set("ProductName", "collections2mo2-rs")
         .set("FileDescription", "collections2mo2 command-line tool")
-        .set("LegalCopyright", "Copyright (c) spooknik. GPL-3.0-or-later.")
+        .set("LegalCopyright", "Original project by spooknik. Rust rewrite by Zira3l137. GPL-3.0-or-later.")
         .set("OriginalFilename", "c2mo2.exe")
         .set("FileVersion", version)
         .set("ProductVersion", version);

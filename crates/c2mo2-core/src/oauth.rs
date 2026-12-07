@@ -21,58 +21,137 @@ use base64::Engine;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use rand::RngCore;
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::nexus::{NexusError, NexusResult, APPLICATION_NAME, VERSION};
+use crate::nexus::{NexusError, NexusResult, APPLICATION_NAME};
+use crate::VERSION;
 
 pub const AUTHORIZE_URL: &str = "https://users.nexusmods.com/oauth/authorize";
 pub const TOKEN_URL: &str = "https://users.nexusmods.com/oauth/token";
 pub const REVOKE_URL: &str = "https://users.nexusmods.com/oauth/revoke";
 pub const AUTHORIZED_APPS_URL: &str = "https://users.nexusmods.com/oauth/authorized_applications";
 pub const REDIRECT_PATH: &str = "/callback";
-pub const SCOPE: &str = "";
 /// Refresh this many seconds before expiry so a long download run never trips over it.
 pub const REFRESH_MARGIN: f64 = 300.0;
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
-pub const KEYRING_SERVICE: &str = "collections2mo2";
+pub const KEYRING_SERVICE: &str = APPLICATION_NAME;
 pub const KEYRING_USERNAME: &str = "nexus-oauth";
 const CHUNK_CHARS: usize = 1000;
+const PERSONAL_KEY_USERNAME: &str = "nexus-personal-api-key";
 
-/// Load `KEY=VALUE` pairs from a `.env` in the working directory; existing variables win.
-fn load_dotenv() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let Ok(text) = std::fs::read_to_string(".env") else { return };
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let line = line.strip_prefix("export ").unwrap_or(line);
-            if let Some((k, v)) = line.split_once('=') {
-                let k = k.trim();
-                let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-                if std::env::var_os(k).is_none() {
-                    std::env::set_var(k, v);
-                }
-            }
-        }
+/// Read settings from the working directory without changing the process environment.
+fn setting(name: &str) -> Option<String> {
+    static DOTENV: Lazy<std::collections::HashMap<String, String>> = Lazy::new(|| {
+        let Ok(text) = std::fs::read_to_string(".env") else {
+            return Default::default();
+        };
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter_map(|line| line.strip_prefix("export ").unwrap_or(line).split_once('='))
+            .map(|(key, value)| (key.trim().to_owned(), value.trim().trim_matches(['"', '\'']).to_owned()))
+            .collect()
     });
+    std::env::var(name).ok().or_else(|| DOTENV.get(name).cloned())
 }
 
-pub fn client_id() -> String {
-    load_dotenv();
-    std::env::var("C2MO2_NEXUS_CLIENT_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "collections2mo2".into())
+pub fn client_id() -> Option<&'static str> {
+    static CLIENT_ID: Lazy<Option<String>> = Lazy::new(|| {
+        setting("C2MO2_NEXUS_CLIENT_ID")
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| option_env!("C2MO2_NEXUS_CLIENT_ID").map(str::to_owned))
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty() && id != "collections2mo2")
+    });
+    CLIENT_ID.as_deref()
+}
+
+pub const REGISTRATION_HINT: &str = "Browser sign-in requires a Nexus Mods OAuth client registered for collections2mo2-rs (C2MO2_NEXUS_CLIENT_ID). For personal use or testing, use the GUI's personal API key sign-in or set NEXUS_API_KEY. See docs/development.md.";
+
+fn require_client_id() -> NexusResult<&'static str> {
+    client_id().ok_or_else(|| oauth_err(REGISTRATION_HINT))
+}
+
+pub fn personal_api_key_configured() -> bool {
+    personal_api_key().is_some()
+}
+
+pub(crate) fn personal_api_key() -> Option<NexusResult<HeaderValue>> {
+    let key = setting("NEXUS_API_KEY")?;
+    (!key.trim().is_empty()).then(|| parse_personal_api_key(&key))
+}
+
+pub(crate) fn parse_personal_api_key(key: &str) -> NexusResult<HeaderValue> {
+    let key = key.trim();
+    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(oauth_err("Enter a valid personal API key from Nexus Mods."));
+    }
+    let mut header = HeaderValue::from_str(key).map_err(|_| oauth_err("The personal API key contains invalid characters."))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn personal_key_entry() -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new(KEYRING_SERVICE, PERSONAL_KEY_USERNAME)
+}
+
+/// A key entered in the GUI, with an in-memory copy for this session.
+struct PersonalKey {
+    header: Option<HeaderValue>,
+    stored: bool,
+}
+
+static CACHED_PERSONAL: Mutex<Option<PersonalKey>> = Mutex::new(None);
+
+fn load_personal_key() -> PersonalKey {
+    let saved = personal_key_entry().and_then(|entry| entry.get_password()).ok();
+    PersonalKey {
+        stored: saved.is_some(),
+        header: saved.and_then(|key| parse_personal_api_key(&key).ok()),
+    }
+}
+
+fn saved_personal_key() -> Option<HeaderValue> {
+    CACHED_PERSONAL.lock().get_or_insert_with(load_personal_key).header.clone()
+}
+
+/// Remember an already-validated key. It remains usable for this session if the OS
+/// credential store is unavailable.
+pub(crate) fn remember_personal_key(key: HeaderValue) -> bool {
+    let mut cached = CACHED_PERSONAL.lock();
+    let stored = key
+        .to_str()
+        .is_ok_and(|text| personal_key_entry().and_then(|entry| entry.set_password(text)).is_ok());
+    let has_stored_key = stored || cached.as_ref().is_some_and(|state| state.stored);
+    *cached = Some(PersonalKey {
+        header: Some(key),
+        stored: has_stored_key,
+    });
+    stored
+}
+
+pub(crate) fn forget_personal_key() -> Result<(), keyring::Error> {
+    // Populate the cache if called from a CLI logout before any credential lookup.
+    let mut cached = CACHED_PERSONAL.lock();
+    let state = cached.get_or_insert_with(load_personal_key);
+    state.header = None;
+    if state.stored {
+        match personal_key_entry().and_then(|entry| entry.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => state.stored = false,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 pub fn redirect_port() -> u16 {
-    load_dotenv();
-    std::env::var("C2MO2_OAUTH_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(43119)
+    setting("C2MO2_OAUTH_PORT")
+        .and_then(|s| s.parse().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(43119)
 }
 
 pub fn redirect_uri() -> String {
@@ -184,16 +263,15 @@ pub struct TokenStore {
     pub username: String,
 }
 
-impl Default for TokenStore {
-    fn default() -> Self {
+impl TokenStore {
+    fn for_client(id: &str) -> Self {
+        let client = hex::encode(Sha256::digest(id.as_bytes()));
         Self {
             service: KEYRING_SERVICE.into(),
-            username: KEYRING_USERNAME.into(),
+            username: format!("{KEYRING_USERNAME}-{client}"),
         }
     }
-}
 
-impl TokenStore {
     fn get(&self, user: &str) -> Option<String> {
         keyring::Entry::new(&self.service, user).ok()?.get_password().ok()
     }
@@ -262,12 +340,11 @@ fn random_state() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn authorize_url(challenge: &str, state: &str) -> String {
+fn authorize_url(id: &str, challenge: &str, state: &str) -> String {
     let mut url = url::Url::parse(AUTHORIZE_URL).expect("authorize url");
     url.query_pairs_mut()
-        .append_pair("client_id", &client_id())
+        .append_pair("client_id", id)
         .append_pair("response_type", "code")
-        .append_pair("scope", SCOPE)
         .append_pair("redirect_uri", &redirect_uri())
         .append_pair("state", state)
         .append_pair("code_challenge_method", "S256")
@@ -277,7 +354,7 @@ pub fn authorize_url(challenge: &str, state: &str) -> String {
 
 fn page(title: &str, text: &str) -> String {
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>collections2mo2</title>\
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>collections2mo2-rs</title>\
 <style>body{{font-family:system-ui,sans-serif;background:#1c1c1e;color:#eee;display:flex;\
 align-items:center;justify-content:center;height:100vh;margin:0}}div{{max-width:32rem;text-align:center}}</style>\
 </head><body><div><h1>{title}</h1><p>{text}</p></div></body></html>"
@@ -291,7 +368,7 @@ pub fn wait_for_code(state: &str, timeout: Duration, cancel: Option<&AtomicBool>
     let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| {
         oauth_err(format!(
             "could not listen on 127.0.0.1:{port} for the sign-in callback ({e}). \
-             Another program (or another copy of collections2mo2) is using that port."
+             Another program (or another copy of collections2mo2-rs) is using that port."
         ))
     })?;
     ready();
@@ -321,7 +398,7 @@ pub fn wait_for_code(state: &str, timeout: Duration, cancel: Option<&AtomicBool>
             );
         };
         let Some(parsed) = parsed.filter(|u| u.path() == REDIRECT_PATH) else {
-            respond(req, 404, "Not found", "This is collections2mo2's sign-in listener.");
+            respond(req, 404, "Not found", "This is the collections2mo2-rs sign-in listener.");
             continue;
         };
         let q: std::collections::HashMap<String, String> = parsed.query_pairs().into_owned().collect();
@@ -330,13 +407,18 @@ pub fn wait_for_code(state: &str, timeout: Duration, cancel: Option<&AtomicBool>
                 req,
                 400,
                 "Sign-in mismatch",
-                "This response does not belong to the current sign-in attempt. Go back to collections2mo2 and try again.",
+                "This response does not belong to the current sign-in attempt. Go back to collections2mo2-rs and try again.",
             );
             continue;
         }
         if let Some(err) = q.get("error") {
             let msg = q.get("error_description").unwrap_or(err).clone();
-            respond(req, 200, "Sign-in cancelled", "collections2mo2 was not given access. You can close this tab.");
+            respond(
+                req,
+                200,
+                "Sign-in cancelled",
+                "collections2mo2-rs was not given access. You can close this tab.",
+            );
             return Err(oauth_err(format!("Nexus Mods did not authorise the app: {msg}")));
         }
         match q.get("code").filter(|c| !c.is_empty()) {
@@ -344,8 +426,8 @@ pub fn wait_for_code(state: &str, timeout: Duration, cancel: Option<&AtomicBool>
                 respond(
                     req,
                     200,
-                    "Signed in",
-                    "collections2mo2 is now connected to your Nexus Mods account. You can close this tab and return to the app.",
+                    "Authorization received",
+                    "You can close this tab and return to collections2mo2-rs to finish signing in.",
                 );
                 return Ok(code.clone());
             }
@@ -397,8 +479,7 @@ pub fn exchange_code(code: &str, verifier: &str) -> NexusResult<Tokens> {
     post_token(&[
         ("grant_type", "authorization_code".into()),
         ("redirect_uri", redirect_uri()),
-        ("scope", SCOPE.into()),
-        ("client_id", client_id()),
+        ("client_id", require_client_id()?.into()),
         ("code", code.into()),
         ("code_verifier", verifier.into()),
     ])
@@ -408,7 +489,7 @@ pub fn exchange_code(code: &str, verifier: &str) -> NexusResult<Tokens> {
 pub fn refresh(tokens: &Tokens) -> NexusResult<Tokens> {
     let mut fresh = post_token(&[
         ("grant_type", "refresh_token".into()),
-        ("client_id", client_id()),
+        ("client_id", require_client_id()?.into()),
         ("refresh_token", tokens.refresh_token.clone()),
     ])?;
     if fresh.refresh_token.is_empty() {
@@ -420,9 +501,10 @@ pub fn refresh(tokens: &Tokens) -> NexusResult<Tokens> {
 /// Run the whole browser sign-in and persist the result. `open_url` receives the
 /// authorize URL once the listener is up (default: the system browser).
 pub fn login(open_url: Option<&dyn Fn(&str)>, cancel: Option<&AtomicBool>) -> NexusResult<Tokens> {
+    let id = require_client_id()?;
     let verifier = make_verifier();
     let state = random_state();
-    let url = authorize_url(&make_challenge(&verifier), &state);
+    let url = authorize_url(id, &make_challenge(&verifier), &state);
     let code = wait_for_code(&state, LOGIN_TIMEOUT, cancel, || match open_url {
         Some(f) => f(&url),
         None => {
@@ -432,7 +514,7 @@ pub fn login(open_url: Option<&dyn Fn(&str)>, cancel: Option<&AtomicBool>) -> Ne
         }
     })?;
     let tokens = exchange_code(&code, &verifier)?;
-    let store = TokenStore::default();
+    let store = TokenStore::for_client(id);
     store.save(&tokens)?;
     set_cached(Some(Arc::new(BearerAuth::new(tokens.clone(), Some(store)))));
     Ok(tokens)
@@ -473,21 +555,35 @@ impl BearerAuth {
 }
 
 /// A [`BearerAuth`] over the stored sign-in, or `None` when nobody is signed in.
-pub fn saved_auth() -> Option<Arc<BearerAuth>> {
-    let store = TokenStore::default();
+fn saved_auth() -> Option<Arc<BearerAuth>> {
+    let id = client_id()?;
+    let store = TokenStore::for_client(id);
     let tokens = store.load()?;
     Some(Arc::new(BearerAuth::new(tokens, Some(store))))
 }
 
 static CACHED: Lazy<Mutex<Option<Option<Arc<BearerAuth>>>>> = Lazy::new(|| Mutex::new(None));
 
-/// The process-wide sign-in (one per process so every client shares the refresh lock).
-pub fn default_auth() -> Option<Arc<BearerAuth>> {
+#[derive(Clone)]
+pub enum NexusAuth {
+    Bearer(Arc<BearerAuth>),
+    PersonalApiKey(HeaderValue),
+}
+
+/// Explicit key overrides, then the sign-in for this build’s mode.
+pub fn default_auth() -> Option<NexusAuth> {
+    if let Some(key) = personal_api_key() {
+        return key.ok().map(NexusAuth::PersonalApiKey);
+    }
+    if client_id().is_none() {
+        return saved_personal_key().map(NexusAuth::PersonalApiKey);
+    }
+
     let mut cached = CACHED.lock();
     if cached.is_none() {
         *cached = Some(saved_auth());
     }
-    cached.clone().flatten()
+    cached.clone().flatten().map(NexusAuth::Bearer)
 }
 
 fn set_cached(auth: Option<Arc<BearerAuth>>) {
@@ -496,6 +592,7 @@ fn set_cached(auth: Option<Arc<BearerAuth>>) {
 
 /// Ask Nexus to invalidate the pair (RFC 7009). Best effort.
 pub fn revoke(tokens: &Tokens) -> bool {
+    let Some(id) = client_id() else { return false };
     let (token, hint) = if tokens.refresh_token.is_empty() {
         (tokens.access_token.clone(), "access_token")
     } else {
@@ -504,7 +601,7 @@ pub fn revoke(tokens: &Tokens) -> bool {
     token_http()
         .post(REVOKE_URL)
         .timeout(Duration::from_secs(15))
-        .form(&[("token", token), ("token_type_hint", hint.into()), ("client_id", client_id())])
+        .form(&[("token", token), ("token_type_hint", hint.into()), ("client_id", id.into())])
         .send()
         .map(|r| r.status().as_u16() < 400)
         .unwrap_or(false)
@@ -512,7 +609,8 @@ pub fn revoke(tokens: &Tokens) -> bool {
 
 /// Forget the sign-in locally and (best effort) revoke it on Nexus.
 pub fn sign_out(revoke_remote: bool) {
-    let store = TokenStore::default();
+    let Some(id) = client_id() else { return };
+    let store = TokenStore::for_client(id);
     let tokens = store.load();
     store.clear();
     set_cached(None);
@@ -524,6 +622,28 @@ pub fn sign_out(revoke_remote: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_personal_key_is_trimmed_and_sensitive() {
+        let key = parse_personal_api_key("  test-token\r\n").unwrap();
+        assert_eq!(key.to_str().unwrap(), "test-token");
+        assert!(key.is_sensitive());
+        assert!(parse_personal_api_key("  ").is_err());
+        assert!(parse_personal_api_key("test-token\r\nInvalid").is_err());
+    }
+
+    #[test]
+    fn authorization_url_uses_configured_client_and_pkce() {
+        let url = url::Url::parse(&authorize_url("registered-client", "challenge", "state")).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(url.host_str(), Some("users.nexusmods.com"));
+        assert_eq!(query["client_id"], "registered-client");
+        assert_eq!(query["redirect_uri"], redirect_uri());
+        assert_eq!(query["state"], "state");
+        assert_eq!(query["response_type"], "code");
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert_eq!(query["code_challenge"], "challenge");
+    }
 
     #[test]
     fn pkce_lengths() {

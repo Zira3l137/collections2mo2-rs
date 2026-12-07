@@ -8,11 +8,14 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
+use std::time::Duration;
 
 use iced::futures::channel::oneshot;
 use parking_lot::Mutex;
 
+use c2mo2_core::optional_mods::OptionalMod;
 use c2mo2_core::reporter::{Bytes, Reporter};
 
 /// One thing the engine said.
@@ -36,11 +39,23 @@ pub enum Event {
     },
 }
 
+pub struct OptionalPrompt {
+    pub choices: Vec<OptionalMod>,
+    reply: SyncSender<Vec<bool>>,
+}
+
+impl OptionalPrompt {
+    pub fn submit(self) {
+        let _ = self.reply.send(self.choices.into_iter().map(|choice| choice.selected).collect());
+    }
+}
+
 #[derive(Default)]
 pub struct GuiReporter {
     queue: Mutex<Vec<Event>>,
     pending: Mutex<Option<Event>>,
     cancel: AtomicBool,
+    optional_prompt: Mutex<Option<OptionalPrompt>>,
 }
 
 impl GuiReporter {
@@ -50,6 +65,10 @@ impl GuiReporter {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_optional_prompt(&self) -> Option<OptionalPrompt> {
+        self.optional_prompt.lock().take()
     }
 
     fn flush_pending(&self, queue: &mut Vec<Event>) {
@@ -104,6 +123,22 @@ impl Reporter for GuiReporter {
             },
             true,
         );
+    }
+
+    fn choose_optional_mods(&self, choices: &[OptionalMod]) -> Option<Vec<bool>> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        *self.optional_prompt.lock() = Some(OptionalPrompt {
+            choices: choices.to_vec(),
+            reply,
+        });
+        while !self.cancelled() {
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(selected) => return (!self.cancelled()).then_some(selected),
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        None
     }
 
     fn cancelled(&self) -> bool {

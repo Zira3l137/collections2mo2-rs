@@ -60,7 +60,7 @@ pub fn mo2_game_name(domain: &str) -> Result<&'static str, NexusError> {
         all.sort_unstable();
         NexusError::Api(format!(
             "unknown Nexus domain {}; this game is not supported yet (supported domains: {}). \
-             Please open an issue at https://github.com/spooknik/collections2mo2/issues",
+             Please open an issue at https://github.com/Zira3l137/collections2mo2-rs/issues",
             crate::util::py_repr(domain),
             all.join(", ")
         ))
@@ -163,6 +163,8 @@ pub struct RunState {
     pub domain: String,
     pub game_name: String,
     pub entries: Vec<DownloadEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_optional: Option<crate::optional_mods::Selection>,
 }
 
 /// Thread-safe byte counter shared by download workers, reporting at most every ~2 MiB.
@@ -705,6 +707,7 @@ pub struct DownloadOptions<'a> {
     pub jobs: usize,
     pub limit: Option<usize>,
     pub include_optional: bool,
+    pub selected_optional: Option<&'a crate::optional_mods::Selection>,
     pub json_path: Option<&'a Path>,
     /// Only download mods whose `source.tag` (or name) is in this set.
     pub only_tags: Option<&'a std::collections::HashSet<String>>,
@@ -719,7 +722,17 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
         bail!("could not determine game domain from manifest");
     };
     let game_name = mo2_game_name(&domain)?;
-    let mut selected: Vec<&Mod> = manifest.mods.iter().filter(|m| opts.include_optional || !m.optional).collect();
+    let mut selected: Vec<&Mod> = manifest
+        .mods
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let include = opts
+                .selected_optional
+                .map_or(opts.include_optional || !m.optional, |selected| crate::optional_mods::includes(i, m, selected));
+            include.then_some(m)
+        })
+        .collect();
     if let Some(only) = opts.only_tags {
         selected.retain(|m| only.contains(m.tag_or_name()));
     }
@@ -732,6 +745,7 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
         domain: domain.clone(),
         game_name: game_name.into(),
         entries: vec![],
+        selected_optional: opts.selected_optional.cloned(),
     };
     let downloads_json = opts.json_path.map(Path::to_path_buf).unwrap_or_else(|| opts.out_dir.join("downloads.json"));
     let total = selected.len();
@@ -856,6 +870,74 @@ mod tests {
         zip_folder(&src, &dest).unwrap();
         let entries = crate::sevenzip::list_archive(&dest).unwrap();
         assert_eq!(entries[0].path, "textures/a.dds");
+    }
+
+    #[test]
+    fn selected_optional_mods_are_the_only_optionals_downloaded_and_installed() {
+        use crate::archive_inspect::run_inspect;
+        use crate::installer::{run_install, InstallOptions};
+        use crate::optional_mods::Selection;
+        use crate::reporter::NullReporter;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manifest_path = root.join("collection.json");
+        let manifest = serde_json::json!({
+            "info": {"domainName": "skyrimspecialedition"},
+            "mods": [
+                {"name": "Required", "source": {"type": "bundle", "tag": "req", "fileExpression": "required"}},
+                {"name": "Add-on", "optional": true, "source": {"type": "bundle", "tag": "addon-a", "fileExpression": "excluded"}},
+                {"name": "Add-on", "optional": true, "source": {"type": "bundle", "tag": "addon-b", "fileExpression": "included"}}
+            ]
+        });
+        write_json(&manifest_path, &manifest).unwrap();
+        for directory in ["required", "excluded", "included"] {
+            let bundled = root.join(BUNDLED_DIR).join(directory).join("textures");
+            fs::create_dir_all(&bundled).unwrap();
+            fs::write(bundled.join(format!("{directory}.dds")), directory).unwrap();
+        }
+
+        let downloads = root.join("downloads");
+        let downloads_json = root.join("downloads.json");
+        let opts = DownloadOptions {
+            manifest_path: &manifest_path,
+            out_dir: &downloads,
+            jobs: 1,
+            limit: None,
+            include_optional: true,
+            selected_optional: Some(&Selection::from([2])),
+            json_path: Some(&downloads_json),
+            only_tags: None,
+        };
+        let (state, ok) = run_download(&NexusClient::new(None), &opts, &NullReporter).unwrap();
+        assert!(ok);
+        assert_eq!(
+            state.entries.iter().filter_map(|entry| entry.tag.as_deref()).collect::<Vec<_>>(),
+            ["req", "addon-b"]
+        );
+        assert!(!downloads.join("Bundled - excluded.zip").exists());
+
+        let inspect_json = root.join("inspect.json");
+        let (_, errors) = run_inspect(&downloads_json, Some(&inspect_json), 1, &NullReporter).unwrap();
+        assert_eq!(errors, 0);
+        let mods_dir = root.join("mods");
+        let (_, installed, errors) = run_install(
+            &InstallOptions {
+                inspect_json,
+                mods_dir: Some(mods_dir.clone()),
+                jobs: 1,
+                ..Default::default()
+            },
+            &NullReporter,
+        )
+        .unwrap();
+        assert_eq!(errors, 0);
+        assert_eq!(installed.entries.iter().map(|entry| entry.tag.as_str()).collect::<Vec<_>>(), ["req", "addon-b"]);
+        assert!(installed
+            .entries
+            .into_iter()
+            .filter(|entry| entry.optional)
+            .all(|entry| { mods_dir.join(entry.folder).join("textures/included.dds").exists() }));
     }
 
     #[test]

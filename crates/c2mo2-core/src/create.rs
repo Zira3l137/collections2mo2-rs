@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde_json::Value;
 
@@ -38,6 +38,7 @@ use crate::ledger::{self, Ledger, SkippedMod};
 use crate::manifest::{fetch_manifest, load_manifest, Manifest};
 use crate::nexus::{CollectionRef, NexusClient, NOT_SIGNED_IN};
 use crate::oauth;
+use crate::optional_mods::{self, OptionalPolicy, Selection};
 use crate::profile::{self, RenderOptions};
 use crate::reporter::Reporter;
 use crate::util::same_path;
@@ -46,11 +47,12 @@ use crate::util::same_path;
 pub const PATH_WARN_LEN: usize = 40;
 
 /// The stage JSON a layer owns, as `(ledger key, pre-layering file name)`.
-pub const STAGE_FILES: [(&str, &str); 4] = [
+pub const STAGE_FILES: [(&str, &str); 5] = [
     ("downloads", "downloads.json"),
     ("inspect", "inspect.json"),
     ("install", "install.json"),
     ("categories", "categories.json"),
+    ("optional-mods", "optional-mods.json"),
 ];
 
 pub const LEGACY_STAGE_DIR_NAME: &str = "c2wj";
@@ -445,6 +447,10 @@ impl LayerPaths {
         self.stage_file("install")
     }
 
+    pub fn optional_mods_json(&self) -> PathBuf {
+        self.stage_file("optional-mods")
+    }
+
     /// The layer's Nexus categories: what install writes into each meta.ini.
     pub fn categories_json(&self) -> PathBuf {
         self.stage_file("categories")
@@ -836,6 +842,7 @@ pub struct LayerOptions {
     pub choices_overrides: Option<PathBuf>,
     pub allow_missing: bool,
     pub skip_errors: bool,
+    pub optional: OptionalPolicy,
 }
 
 impl LayerOptions {
@@ -848,8 +855,30 @@ impl LayerOptions {
             choices_overrides: None,
             allow_missing: false,
             skip_errors: false,
+            optional: OptionalPolicy::Ask,
         }
     }
+}
+
+/// Save the choice before downloading so a retry of this revision uses the same set.
+fn layer_selection(lp: &LayerPaths, manifest: &Manifest, policy: OptionalPolicy, installed: bool, rep: &dyn Reporter) -> Result<Selection> {
+    let path = lp.optional_mods_json();
+    if path.exists() {
+        let selection = crate::util::read_json(&path)?;
+        if !matches!(policy, OptionalPolicy::Ask) {
+            rep.log("Using the optional mod choices already recorded for this layer and revision.");
+        }
+        return Ok(selection);
+    }
+
+    // Legacy installs (including partial runs that already wrote mod folders) used all.
+    let selection = if installed || lp.install_json().exists() {
+        optional_mods::all(&manifest.mods)
+    } else {
+        optional_mods::select(&manifest.mods, &Selection::new(), policy, rep)?
+    };
+    crate::util::write_json(&path, &selection).context("saving optional mod choices")?;
+    Ok(selection)
 }
 
 /// What [`add_layer`] produced.
@@ -920,6 +949,21 @@ pub fn add_layer(paths: &Paths, opts: &LayerOptions, led: &mut Ledger, client: &
     }
     report_game_version(&manifest, Some(game_path), Some(&game_name), rep, is_base);
 
+    let selected = match layer_selection(&lp, &manifest, opts.optional, led.layer(&cref.slug, revision).is_some(), rep) {
+        Ok(selection) => selection,
+        Err(e) => {
+            run.record("fetch", StageStatus::Failed, format!("{e:#}"));
+            return None;
+        }
+    };
+    let mod_count = manifest
+        .mods
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| optional_mods::includes(*i, m, &selected))
+        .count();
+    rep.log(&format!("{mod_count} mods selected ({} optional)", selected.len()));
+
     // -- categories (cosmetic, never fatal)
     if !lp.categories_json().exists() {
         categories::prepare_layer(
@@ -987,6 +1031,7 @@ pub fn add_layer(paths: &Paths, opts: &LayerOptions, led: &mut Ledger, client: &
             jobs: opts.jobs,
             limit: None,
             include_optional: true,
+            selected_optional: Some(&selected),
             json_path: Some(&json_path),
             only_tags: None,
         };
@@ -1446,11 +1491,37 @@ mod tests {
     }
 
     #[test]
+    fn retry_keeps_the_revision_selection() {
+        use crate::manifest::Mod;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path());
+        let manifest = Manifest {
+            mods: vec![Mod {
+                optional: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let layer = LayerPaths::new(&paths, "abc", 1);
+        let selected = layer_selection(&layer, &manifest, OptionalPolicy::Ask, false, &NullReporter).unwrap();
+        assert!(selected.is_empty());
+        assert_eq!(layer_selection(&layer, &manifest, OptionalPolicy::All, false, &NullReporter).unwrap(), selected);
+
+        let legacy_layer = LayerPaths::new(&paths, "legacy", 1);
+        assert_eq!(
+            layer_selection(&legacy_layer, &manifest, OptionalPolicy::Ask, true, &NullReporter).unwrap(),
+            Selection::from([0])
+        );
+    }
+
+    #[test]
     fn layer_files_relative() {
         let paths = Paths::new("/inst");
         let lp = LayerPaths::new(&paths, "abc", 3);
         let files = lp.ledger_files();
         assert_eq!(files["install"], "c2mo2/abc-3.install.json");
-        assert_eq!(files.len(), 4);
+        assert_eq!(files["optional-mods"], "c2mo2/abc-3.optional-mods.json");
+        assert_eq!(files.len(), 5);
     }
 }

@@ -7,23 +7,22 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::oauth::BearerAuth;
+use crate::oauth::NexusAuth;
+use crate::VERSION;
 
 pub const API_BASE: &str = "https://api.nexusmods.com";
 pub const API_HOST: &str = "api.nexusmods.com";
 pub const GRAPHQL_URL: &str = "https://api.nexusmods.com/v2/graphql";
-pub const APPLICATION_NAME: &str = "collections2mo2";
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APPLICATION_NAME: &str = "collections2mo2-rs";
 
 pub fn user_agent() -> String {
-    format!("{APPLICATION_NAME}/{VERSION} (+https://github.com/spooknik/collections2mo2)")
+    format!("{APPLICATION_NAME}/{VERSION} (+{})", env!("CARGO_PKG_REPOSITORY"))
 }
 
 pub const SIGN_IN_HINT: &str = "Sign in first (`c2mo2 login`, or the GUI's Sign in page).";
@@ -55,10 +54,7 @@ pub type NexusResult<T> = Result<T, NexusError>;
 /// True for requests to the API host itself -- the only place credentials go. Download
 /// URLs point at signed CDN hosts; sending the token there would leak it for nothing.
 pub fn is_api_request(url: &str) -> bool {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(API_HOST)))
-        .unwrap_or(false)
+    url::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some(API_HOST) && u.port_or_known_default() == Some(443))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -99,15 +95,19 @@ fn as_i64(v: &Value) -> i64 {
     v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0)
 }
 
-/// Client for the Nexus API, authenticated by an optional OAuth bearer.
+/// Client for the Nexus API, authenticated by an optional Nexus credential.
 #[derive(Clone)]
 pub struct NexusClient {
     http: reqwest::blocking::Client,
-    auth: Option<Arc<BearerAuth>>,
+    auth: Option<NexusAuth>,
 }
 
 /// Build the shared HTTP client with the identifying headers Nexus's policy asks for.
 pub fn http_client(timeout: Duration) -> reqwest::blocking::Client {
+    http_client_builder(timeout).build().expect("HTTP client")
+}
+
+fn http_client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("Application-Name", APPLICATION_NAME.parse().unwrap());
     headers.insert("Application-Version", VERSION.parse().unwrap());
@@ -118,24 +118,22 @@ pub fn http_client(timeout: Duration) -> reqwest::blocking::Client {
         .timeout(timeout)
         .pool_max_idle_per_host(32)
         .tcp_nodelay(true)
-        .build()
-        .expect("HTTP client")
 }
 
 impl NexusClient {
-    pub fn new(auth: Option<Arc<BearerAuth>>) -> Self {
+    pub fn new(auth: Option<NexusAuth>) -> Self {
         Self {
-            http: http_client(Duration::from_secs(60)),
+            // API credentials must never follow a redirect to a CDN or another origin.
+            http: http_client_builder(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("Nexus API client"),
             auth,
         }
     }
 
     pub fn authenticated(&self) -> bool {
         self.auth.is_some()
-    }
-
-    pub fn auth(&self) -> Option<&Arc<BearerAuth>> {
-        self.auth.as_ref()
     }
 
     /// Plain HTTP client (no credentials), for CDN and third-party downloads. Downloads get
@@ -160,10 +158,12 @@ impl NexusClient {
 
     fn api_request(&self, method: reqwest::Method, url: &str) -> NexusResult<reqwest::blocking::RequestBuilder> {
         let mut req = self.http.request(method, url).header("Accept", "application/json");
-        if let Some(auth) = &self.auth {
-            if is_api_request(url) {
-                req = req.bearer_auth(auth.access_token()?);
-            }
+        if is_api_request(url) {
+            req = match &self.auth {
+                Some(NexusAuth::Bearer(auth)) => req.bearer_auth(auth.access_token()?),
+                Some(NexusAuth::PersonalApiKey(key)) => req.header("apikey", key.clone()),
+                None => req,
+            };
         }
         Ok(req)
     }
@@ -437,6 +437,22 @@ mod tests {
         assert_eq!(r.game, "skyrimspecialedition");
         assert_eq!(r.slug, "h2uqa3");
         assert!(CollectionRef::parse("https://example.com").is_err());
+    }
+
+    #[test]
+    fn personal_key_only_goes_to_the_nexus_api_origin() {
+        let mut key = reqwest::header::HeaderValue::from_static("test-value");
+        key.set_sensitive(true);
+        let client = NexusClient::new(Some(NexusAuth::PersonalApiKey(key)));
+        let request = |url| client.api_request(reqwest::Method::GET, url).unwrap().build().unwrap();
+        assert!(request("https://api.nexusmods.com/v1/users/validate.json").headers()["apikey"].is_sensitive());
+        for url in [
+            "https://cf-files.nexusmods.com/x",
+            "http://api.nexusmods.com/x",
+            "https://api.nexusmods.com:8080/x",
+        ] {
+            assert!(!request(url).headers().contains_key("apikey"));
+        }
     }
 
     #[test]

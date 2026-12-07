@@ -41,6 +41,12 @@ pub struct ModFields {
     pub path: Option<String>,
 }
 
+impl ModFields {
+    pub fn tag_or_name(&self) -> &str {
+        self.tag.as_deref().filter(|tag| !tag.is_empty()).unwrap_or(&self.name)
+    }
+}
+
 impl From<&DownloadEntry> for ModFields {
     fn from(e: &DownloadEntry) -> Self {
         Self {

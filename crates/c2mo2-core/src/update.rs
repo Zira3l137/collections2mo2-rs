@@ -36,6 +36,7 @@ use crate::manifest::{fetch_manifest, load_manifest, Manifest, Mod};
 use crate::naming::assign_folder_names;
 use crate::nexus::{CollectionRef, NexusClient, NOT_SIGNED_IN};
 use crate::oauth;
+use crate::optional_mods::{self, OptionalPolicy, Selection};
 use crate::profile::{instance_path, revert_ini_keys};
 use crate::reporter::Reporter;
 use crate::util::{read_json, write_json};
@@ -148,7 +149,7 @@ impl ManifestDiff {
 }
 
 fn tag_of(m: &Mod) -> String {
-    m.source.tag.clone().unwrap_or_default()
+    m.tag_or_name().to_owned()
 }
 
 fn md5_of(m: &Mod) -> String {
@@ -163,9 +164,8 @@ pub fn match_old_mods(old: &[Mod], new: &[Mod]) -> (Vec<(usize, usize)>, Vec<usi
     let mut by_md5: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_modid: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, m) in old.iter().enumerate() {
-        let t = tag_of(m);
-        if !t.is_empty() {
-            by_tag.entry(t).or_default().push(i);
+        if let Some(tag) = m.source.tag.as_deref().filter(|tag| !tag.is_empty()) {
+            by_tag.entry(tag.to_owned()).or_default().push(i);
         }
         if let (Some(a), Some(b)) = (m.source.mod_id, m.source.file_id) {
             by_modfile.entry((a, b)).or_default().push(i);
@@ -184,7 +184,7 @@ pub fn match_old_mods(old: &[Mod], new: &[Mod]) -> (Vec<(usize, usize)>, Vec<usi
     let mut added = Vec::new();
     for (j, m) in new.iter().enumerate() {
         let buckets = [
-            by_tag.get(&tag_of(m)).unwrap_or(&empty),
+            m.source.tag.as_ref().and_then(|tag| by_tag.get(tag)).unwrap_or(&empty),
             match (m.source.mod_id, m.source.file_id) {
                 (Some(a), Some(b)) => by_modfile.get(&(a, b)).unwrap_or(&empty),
                 _ => &empty,
@@ -283,9 +283,18 @@ pub fn diff_manifests(
     taken: Option<&HashMap<String, String>>,
     suffix: &str,
 ) -> ManifestDiff {
-    let (old_mods, new_mods) = (&old_manifest.mods, &new_manifest.mods);
-    let new_folders = assign_folder_names(new_mods, taken, suffix);
-    let fallback_old = assign_folder_names(old_mods, None, "");
+    let new_folders = assign_folder_names(&new_manifest.mods, taken, suffix);
+    let fallback_old = assign_folder_names(&old_manifest.mods, None, "");
+    diff_mods(&old_manifest.mods, &new_manifest.mods, old_folders, &fallback_old, &new_folders)
+}
+
+fn diff_mods(
+    old_mods: &[Mod],
+    new_mods: &[Mod],
+    old_folders: &HashMap<String, String>,
+    fallback_old: &HashMap<String, String>,
+    new_folders: &HashMap<String, String>,
+) -> ManifestDiff {
     let old_folder_of = |m: &Mod| {
         let t = tag_of(m);
         old_folders
@@ -593,7 +602,8 @@ fn rows_by_tag(path: &Path) -> (serde_json::Map<String, Value>, Vec<(String, Val
                 Some(Value::Null) | None => String::new(),
                 Some(other) => other.to_string(),
             };
-            (!t.is_empty()).then(|| (t, e.clone()))
+            let key = if t.is_empty() { e.get("name")?.as_str()?.to_owned() } else { t };
+            (!key.is_empty()).then(|| (key, e.clone()))
         })
         .collect();
     (data, rows)
@@ -616,9 +626,7 @@ fn refresh_entry(entry: &InstallEntry, m: &Mod, folder: &str, file_identity: boo
     if !folder.is_empty() {
         out.folder = folder.into();
     }
-    if let Some(t) = m.source.tag.as_deref().filter(|t| !t.is_empty()) {
-        out.tag = t.into();
-    }
+    out.tag = tag_of(m);
     if file_identity {
         if let Some(h) = m.source.md5.as_deref().filter(|h| !h.is_empty()) {
             out.md5 = h.into();
@@ -655,6 +663,7 @@ pub struct UpdateOptions<'a> {
     pub skip_errors: bool,
     pub purge_old: bool,
     pub choices_overrides: Option<PathBuf>,
+    pub optional: OptionalPolicy,
     /// Asked after the plan is shown, unless `yes` is set.
     pub confirm: Option<&'a (dyn Fn() -> Confirm + Sync)>,
 }
@@ -672,6 +681,7 @@ impl UpdateOptions<'_> {
             skip_errors: false,
             purge_old: false,
             choices_overrides: None,
+            optional: OptionalPolicy::Ask,
             confirm: None,
         }
     }
@@ -757,6 +767,15 @@ pub fn run_update(opts: &UpdateOptions, rep: &dyn Reporter) -> UpdateOutcome {
     outcome
 }
 
+fn update_optional_defaults(old: &[Mod], new: &[Mod], previous: &Selection) -> Selection {
+    let (matches, _, _) = match_old_mods(old, new);
+    matches
+        .into_iter()
+        .filter(|&(i, j)| new[j].optional && optional_mods::includes(i, &old[i], previous))
+        .map(|(_, j)| j)
+        .collect()
+}
+
 fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOutcome) -> Result<i32> {
     let started = Instant::now();
     let paths = Paths::for_instance(&opts.instance);
@@ -823,12 +842,27 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
             return Ok(1);
         }
     };
-    let old_manifest = load_manifest(&old_manifest_path)?;
-    let new_manifest = load_manifest(&new_manifest_path)?;
+    let mut old_manifest = load_manifest(&old_manifest_path)?;
+    let mut new_manifest = load_manifest(&new_manifest_path)?;
     rep.done("fetch", &format!("revision {new_revision} manifest -> {}", new_manifest_path.display()));
 
     let lp_old = LayerPaths::new(&paths, &slug, old_revision);
     let lp_new = LayerPaths::new(&paths, &slug, new_revision);
+    let old_selection: Selection = if lp_old.optional_mods_json().exists() {
+        read_json(&lp_old.optional_mods_json())?
+    } else {
+        // Existing instances predate opt-ins and included every optional archive.
+        optional_mods::all(&old_manifest.mods)
+    };
+    let selection_file = lp_new.optional_mods_json();
+    let new_selection: Selection = if selection_file.exists() {
+        rep.log("Using the optional mod choices already recorded for this layer and revision.");
+        read_json(&selection_file)?
+    } else {
+        let defaults = update_optional_defaults(&old_manifest.mods, &new_manifest.mods, &old_selection);
+        optional_mods::select(&new_manifest.mods, &defaults, opts.optional, rep)?
+    };
+
     if !lp_new.categories_json().exists() {
         let domain = new_manifest.domain().or(led.data.game.domain.clone()).unwrap_or_default();
         categories::prepare_layer(
@@ -842,18 +876,13 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
             rep,
         );
     }
-    let old_install: InstallFile = read_json(&lp_old.install_json()).unwrap_or_default();
-    if old_install.entries.is_empty() {
-        rep.warn(&format!("the layer's install.json is missing or empty ({})", lp_old.install_json().display()));
-        return Ok(2);
-    }
+    let old_install: InstallFile = read_json(&lp_old.install_json())?;
 
     // -- the delta
     let old_entries: HashMap<String, InstallEntry> = old_install
         .entries
         .iter()
-        .filter(|e| !e.tag.is_empty())
-        .map(|e| (e.tag.clone(), e.clone()))
+        .map(|e| (if e.tag.is_empty() { e.name.clone() } else { e.tag.clone() }, e.clone()))
         .collect();
     let old_folders: HashMap<String, String> = old_entries.iter().map(|(t, e)| (t.clone(), e.folder.clone())).collect();
     // Folders this layer alone owns may be reused and renamed; the rest are "taken".
@@ -866,12 +895,25 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
         .map(|(f, r)| (f.clone(), r.md5.clone()))
         .collect();
     let suffix = if is_base { String::new() } else { slug.clone() };
-    let mut diff = diff_manifests(&old_manifest, &new_manifest, &old_folders, Some(&taken), &suffix);
+    let fallback_old = assign_folder_names(&old_manifest.mods, None, "");
+    let new_folders = assign_folder_names(&new_manifest.mods, Some(&taken), &suffix);
+    optional_mods::retain_selected(&mut old_manifest, &old_selection);
+    optional_mods::retain_selected(&mut new_manifest, &new_selection);
+    let mut diff = diff_mods(&old_manifest.mods, &new_manifest.mods, &old_folders, &fallback_old, &new_folders);
     plan_folder_actions(&mut diff, &paths.mods(), &mine);
 
     // -- removals: is the folder still ours to delete?
     let since = layer.updated.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| layer.added.clone());
     let mut keep_notes: HashMap<String, String> = HashMap::new();
+    for d in &mut diff.removed {
+        // Only release the recorded folder. A name inferred from the manifest may
+        // belong to another selected mod if this entry never finished installing.
+        if !old_entries.get(&d.old_tag).is_some_and(|entry| !entry.failed() && entry.folder == d.old_folder)
+            || !led.owners_of(&d.old_folder).contains(&old_owner)
+        {
+            d.old_folder.clear();
+        }
+    }
     for d in diff.removed.iter().filter(|d| !d.old_folder.is_empty()) {
         let others: Vec<String> = led.owners_of(&d.old_folder).into_iter().filter(|o| *o != old_owner).collect();
         if !others.is_empty() {
@@ -933,9 +975,10 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
         return Ok(if answer == Confirm::No { 0 } else { 2 });
     }
 
+    write_json(&selection_file, &new_selection)?;
+
     // -- download / inspect / install the delta
     let install_tags = diff.install_tags();
-    let delta_mods: Vec<Mod> = new_manifest.mods.iter().filter(|m| install_tags.contains(&tag_of(m))).cloned().collect();
     let mut skipped: Vec<SkippedMod> = Vec::new();
     let skip = opts.skip_errors;
     let mut install_failed_names: HashSet<String> = HashSet::new();
@@ -945,8 +988,8 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
 
     let prefix = lp_new.prefix();
     let tmp = |k: &str| paths.stage().join(format!("{prefix}.delta-{k}.json"));
-    let (tmp_manifest, tmp_downloads, tmp_inspect, tmp_install) = (tmp("manifest"), tmp("downloads"), tmp("inspect"), tmp("install"));
-    let scratch = [tmp_manifest.clone(), tmp_downloads.clone(), tmp_inspect.clone(), tmp_install.clone()];
+    let (tmp_downloads, tmp_inspect, tmp_install) = (tmp("downloads"), tmp("inspect"), tmp("install"));
+    let scratch = [&tmp_downloads, &tmp_inspect, &tmp_install];
     let skip_mod = |skipped: &mut Vec<SkippedMod>, name: &str, stage: &str, reason: &str| {
         rep.warn(&format!("  {name}: {reason}"));
         skipped.push(SkippedMod {
@@ -956,20 +999,18 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
         });
     };
 
-    if !delta_mods.is_empty() {
-        let mut delta_manifest = new_manifest.clone();
-        delta_manifest.mods = delta_mods;
-        write_json(&tmp_manifest, &delta_manifest)?;
+    if !install_tags.is_empty() {
         rep.stage("download", None);
         let downloads = paths.downloads();
         let dopts = DownloadOptions {
-            manifest_path: &tmp_manifest,
+            manifest_path: &new_manifest_path,
             out_dir: &downloads,
             jobs: opts.jobs,
             limit: None,
             include_optional: true,
+            selected_optional: Some(&new_selection),
             json_path: Some(&tmp_downloads),
-            only_tags: None,
+            only_tags: Some(&install_tags),
         };
         match run_download(&client, &dopts, rep) {
             Err(e) => {
@@ -1173,6 +1214,7 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
             "domain": pick("domain", led.data.game.domain.clone()),
             "game_name": pick("game_name", led.data.game.mo2_name.clone()),
             "entries": downloads_out,
+            "selected_optional": new_selection,
         }),
     )?;
     write_json(
@@ -1589,6 +1631,17 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn updates_keep_matching_opt_ins_and_leave_new_optionals_unchecked() {
+        let optional = |name, tag, id| Mod {
+            optional: true,
+            ..m(name, tag, id, 1, "")
+        };
+        let old = [optional("Kept", "old-tag", 1), optional("Skipped", "skipped", 2)];
+        let new = [optional("New", "new", 3), optional("Skipped", "skipped", 2), optional("Kept", "changed-tag", 1)];
+        assert_eq!(update_optional_defaults(&old, &new, &Selection::from([0])), Selection::from([2]));
     }
 
     #[test]

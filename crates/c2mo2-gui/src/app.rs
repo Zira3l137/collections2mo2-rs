@@ -7,6 +7,7 @@
 //! 10 Hz tick drains into a [`ProgressPanel`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,17 +25,18 @@ use c2mo2_core::create::{run_create, CreateOptions, LayerOptions};
 use c2mo2_core::game_version::VersionStatus;
 use c2mo2_core::layers::{run_add, run_remove, AddOptions, RemoveOptions};
 use c2mo2_core::ledger::{Ledger, SkippedMod};
+use c2mo2_core::oauth;
 use c2mo2_core::profile;
 use c2mo2_core::update::{run_update, UpdateOptions};
 use c2mo2_core::wabbajack::{run_wabbajack, WabbajackOptions};
 use c2mo2_core::Reporter;
 
-use crate::bridge::{blocking, GuiReporter};
+use crate::bridge::{blocking, GuiReporter, OptionalPrompt};
 use crate::progress::{Level, ProgressPanel};
 use crate::recents::{self, RecentInstance};
 use crate::style::{self, StepState};
 
-const APP_NAME: &str = concat!("collections2mo2 ", env!("CARGO_PKG_VERSION"));
+const APP_NAME: &str = concat!("collections2mo2-rs ", env!("CARGO_PKG_VERSION"));
 const MO2_FIRST_START: Duration = Duration::from_secs(60);
 const MAX_SKIPPED_LINES: usize = 25;
 const NOT_PREMIUM_NOTE: &str = " Automatic mod downloads need Nexus Premium; you can still browse collections, but the download step will fail.";
@@ -179,6 +181,16 @@ pub enum RunOutcome {
     Cancelled,
 }
 
+/// Keep the pasted credential out of debug output for Iced messages.
+#[derive(Clone)]
+pub struct PersonalKeyInput(String);
+
+impl fmt::Debug for PersonalKeyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PersonalKeyInput([redacted])")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Tick,
@@ -194,8 +206,12 @@ pub enum Message {
     SignInStart,
     SignInCancel,
     SignInDone(Result<SignInResult, ApiError>),
+    PersonalKeyChanged(PersonalKeyInput),
+    ConnectPersonalKey,
+    PersonalSignInDone(Result<(SignInResult, bool), ApiError>),
     SignOut,
     OpenAuthorizedApps,
+    OpenApiAccess,
     // collection
     UrlChanged(String),
     Fetch,
@@ -222,6 +238,9 @@ pub enum Message {
     Start,
     RunFinished(i32),
     CancelOperation,
+    OptionalModToggled(usize, bool),
+    SetAllOptionalMods(bool),
+    ConfirmOptionalMods,
     LaunchMo2,
     OpenFolder,
     // manage
@@ -387,6 +406,7 @@ pub struct App {
     signin: Option<SignInResult>,
     checking_signin: bool,
     signin_status: String,
+    personal_key: String,
     signin_cancel: Option<Arc<AtomicBool>>,
     home_recents: Vec<RecentInstance>,
     tool_groups: Vec<(String, Vec<ToolChoice>)>,
@@ -395,6 +415,7 @@ pub struct App {
     m: Manage,
     /// The reporter of the running `create` or Manage action, if any.
     job: Option<Arc<GuiReporter>>,
+    optional_prompt: Option<OptionalPrompt>,
     theme: Theme,
     logo: image::Handle,
 }
@@ -437,6 +458,7 @@ impl App {
             signin: None,
             checking_signin: false,
             signin_status: String::new(),
+            personal_key: String::new(),
             signin_cancel: None,
             home_recents: vec![],
             detected: profile::detect_resolution(),
@@ -444,6 +466,7 @@ impl App {
             m: Manage::default(),
             tool_groups,
             job: None,
+            optional_prompt: None,
             theme: style::theme(),
             logo: image::Handle::from_bytes(crate::ICON),
         };
@@ -581,6 +604,11 @@ impl App {
     /// Drain the running job's events into the panel that shows them.
     fn pump(&mut self) {
         let Some(job) = &self.job else { return };
+        if !job.cancelled() {
+            if let Some(prompt) = job.take_optional_prompt() {
+                self.optional_prompt = Some(prompt);
+            }
+        }
         let events = job.drain();
         let panel = if self.m.action.is_some() { &mut self.m.panel } else { &mut self.w.panel };
         for e in events {
@@ -691,7 +719,12 @@ impl App {
                 }
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.signin_cancel = Some(cancel.clone());
-                self.signin_status = "Waiting for you to approve collections2mo2 in your browser...".into();
+                self.signin_status = if oauth::personal_api_key_configured() {
+                    "Checking your personal Nexus Mods API key..."
+                } else {
+                    "Waiting for you to approve collections2mo2-rs in your browser..."
+                }
+                .into();
                 Task::perform(blocking(move || api::sign_in(None, Some(&cancel))), Message::SignInDone)
             }
             Message::SignInCancel => {
@@ -715,10 +748,48 @@ impl App {
                 }
                 Task::none()
             }
+            Message::PersonalKeyChanged(PersonalKeyInput(key)) => {
+                self.personal_key = key;
+                Task::none()
+            }
+            Message::ConnectPersonalKey => {
+                if self.checking_signin || self.signin.is_some() || self.personal_key.trim().is_empty() {
+                    return Task::none();
+                }
+                let key = std::mem::take(&mut self.personal_key);
+                self.checking_signin = true;
+                self.signin_status = "Checking your personal Nexus Mods API key...".into();
+                Task::perform(blocking(move || api::sign_in_with_personal_key(&key)), Message::PersonalSignInDone)
+            }
+            Message::PersonalSignInDone(result) => {
+                self.checking_signin = false;
+                match result {
+                    Ok((account, stored)) => {
+                        self.signin_status = signed_in_text(&account);
+                        if !stored {
+                            self.signin_status
+                                .push_str(" The system credential store is unavailable. This sign-in lasts until you close the app.");
+                        }
+                        self.signin = Some(account);
+                    }
+                    Err(error) => self.signin_status = error.to_string(),
+                }
+                Task::none()
+            }
             Message::SignOut => {
-                api::sign_out();
                 self.signin = None;
-                self.signin_status = "Signed out.".into();
+                self.personal_key.clear();
+                self.signin_status = match api::sign_out() {
+                    Err(error) => error.to_string(),
+                    Ok(()) if oauth::personal_api_key_configured() => "Remove NEXUS_API_KEY from the environment or .env and restart to stop using it.".into(),
+                    Ok(()) => "Signed out.".into(),
+                };
+                Task::none()
+            }
+            Message::OpenApiAccess => {
+                if open::that_detached("https://www.nexusmods.com/users/myaccount?tab=api%20access").is_err() {
+                    self.signin_status = "Could not open the browser. Go to Nexus Mods → Site Preferences → API Access.".into();
+                }
                 Task::none()
             }
             Message::OpenAuthorizedApps => {
@@ -852,6 +923,7 @@ impl App {
                 self.pump();
                 let cancelled = self.job.as_ref().is_some_and(|j| j.cancelled());
                 self.job = None;
+                self.optional_prompt = None;
                 let w = &mut self.w;
                 w.panel.finish();
                 if code == 0 {
@@ -879,7 +951,28 @@ impl App {
                 }
                 Task::none()
             }
+            Message::OptionalModToggled(index, selected) => {
+                if let Some(choice) = self.optional_prompt.as_mut().and_then(|prompt| prompt.choices.get_mut(index)) {
+                    choice.selected = selected;
+                }
+                Task::none()
+            }
+            Message::SetAllOptionalMods(selected) => {
+                if let Some(prompt) = &mut self.optional_prompt {
+                    for choice in &mut prompt.choices {
+                        choice.selected = selected;
+                    }
+                }
+                Task::none()
+            }
+            Message::ConfirmOptionalMods => {
+                if let Some(prompt) = self.optional_prompt.take() {
+                    prompt.submit();
+                }
+                Task::none()
+            }
             Message::CancelOperation => {
+                self.optional_prompt = None;
                 if let Some(job) = &self.job {
                     job.cancel();
                     let panel = if self.m.action.is_some() { &mut self.m.panel } else { &mut self.w.panel };
@@ -1151,6 +1244,7 @@ impl App {
                 self.pump();
                 let cancelled = self.job.as_ref().is_some_and(|j| j.cancelled());
                 self.job = None;
+                self.optional_prompt = None;
                 self.m.action = None;
                 self.m.panel.finish();
                 self.m.panel.set_complete(result.is_ok());
@@ -1239,6 +1333,7 @@ impl App {
                 choices_overrides: None,
                 allow_missing: false,
                 skip_errors: w.skip_errors,
+                optional: Default::default(),
             },
             out,
             game_path,
@@ -1268,6 +1363,16 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        if let Some(prompt) = &self.optional_prompt {
+            return column![
+                self.view_header(),
+                container(container(self.view_optional_mods(prompt)).max_width(CONTENT_WIDTH).width(Fill).height(Fill))
+                    .center_x(Fill)
+                    .height(Fill)
+                    .padding([20, 24]),
+            ]
+            .into();
+        }
         let body = match self.page {
             Page::SignIn => self.view_signin(),
             Page::Home => self.view_home(),
@@ -1403,54 +1508,88 @@ impl App {
         )
     }
 
+    fn view_optional_mods(&self, prompt: &OptionalPrompt) -> Element<'_, Message> {
+        let choices = prompt.choices.iter().enumerate().fold(Column::new().spacing(8), |list, (i, choice)| {
+            list.push(
+                checkbox(choice.selected)
+                    .label(choice.label.clone())
+                    .on_toggle(move |checked| Message::OptionalModToggled(i, checked)),
+            )
+        });
+        let selected = prompt.choices.iter().filter(|choice| choice.selected).count();
+        column![
+            text("Optional mods").size(26).font(style::BOLD),
+            text("Choose which optional mods to install with this collection revision.").style(style::muted),
+            row![
+                secondary("Select all").on_press(Message::SetAllOptionalMods(true)),
+                secondary("Clear selection").on_press(Message::SetAllOptionalMods(false)),
+            ]
+            .spacing(8),
+            scroll(choices).width(Fill),
+            row![
+                secondary("Cancel installation").on_press(Message::CancelOperation),
+                space().width(Fill),
+                text(format!("{selected} selected")).size(13).style(style::muted),
+                primary("Continue").on_press(Message::ConfirmOptionalMods),
+            ]
+            .spacing(8),
+        ]
+        .spacing(14)
+        .height(Fill)
+        .into()
+    }
+
     fn view_signin(&self) -> Element<'_, Message> {
-        let waiting = self.signin_cancel.is_some();
-        let mut buttons = row![primary("Sign in with Nexus Mods").on_press_maybe((!waiting).then_some(Message::SignInStart))].spacing(10);
-        if waiting {
-            buttons = buttons.push(secondary("Cancel").on_press(Message::SignInCancel));
-        } else if self.signin.is_some() {
-            buttons = buttons.push(secondary("Sign out").on_press(Message::SignOut));
-        }
+        let from_env = oauth::personal_api_key_configured();
+        let browser = oauth::client_id().is_some() && !from_env;
+        let waiting = self.checking_signin || self.signin_cancel.is_some();
         let status = match (&self.signin, self.signin_status.is_empty()) {
-            (Some(s), true) => signed_in_text(s),
+            (Some(account), true) => signed_in_text(account),
             _ => self.signin_status.clone(),
         };
-        let point =
-            |title: &'static str, body: &'static str| column![text(title).size(14).font(style::BOLD), text(body).size(13).style(style::muted)].spacing(3);
-        let mut c = column![
+        let mut content = column![
             image(self.logo.clone()).width(56).height(56),
             text("Sign in to Nexus Mods").size(26).font(style::BOLD),
-            text("collections2mo2 downloads mod files straight from Nexus Mods on your behalf.").style(style::muted),
-            point(
-                "Official browser sign-in",
-                "It connects through Nexus's OAuth sign-in in your browser, so this app never sees your password."
-            ),
-            point(
-                "Premium for automatic downloads",
-                "Without Premium, Nexus will not issue the direct download links this tool needs."
-            ),
-            point(
-                "Stays on this PC",
-                "The token Nexus hands back is kept in the system credential store and only ever sent to Nexus Mods."
-            ),
-            buttons,
         ]
         .spacing(16);
-        if !status.is_empty() {
-            let t = text(status).size(13);
-            c = c.push(if self.signin.is_some() {
-                t.style(style::success)
+
+        if self.signin.is_some() {
+            content = content.push(secondary("Sign out").on_press(Message::SignOut));
+        } else if browser || from_env {
+            let (label, hint) = if browser {
+                ("Sign in with Nexus Mods", "Approve access in your browser, then return here.")
             } else {
-                t.style(style::muted)
-            });
+                ("Check personal API key", "Using the personal key from NEXUS_API_KEY.")
+            };
+            let mut buttons = row![primary(label).on_press_maybe((!waiting).then_some(Message::SignInStart))].spacing(8);
+            if browser && self.signin_cancel.is_some() {
+                buttons = buttons.push(secondary("Cancel").on_press(Message::SignInCancel));
+            }
+            content = content.push(text(hint).style(style::muted)).push(buttons);
+        } else {
+            let submit = (!waiting && !self.personal_key.trim().is_empty()).then_some(Message::ConnectPersonalKey);
+            let key_input = input("Personal API key", &self.personal_key)
+                .secure(true)
+                .on_input_maybe((!waiting).then_some(|key| Message::PersonalKeyChanged(PersonalKeyInput(key))))
+                .on_submit_maybe(submit.clone());
+            content = content
+                .push(text("For personal use or testing, copy your Personal API Key from Nexus Mods.").style(style::muted))
+                .push(secondary("Open Nexus Mods API Access").on_press(Message::OpenApiAccess))
+                .push(key_input)
+                .push(primary("Connect").on_press_maybe(submit));
         }
-        column![
-            card(c).padding(28),
-            space().height(Fill),
-            ghost("Manage access on nexusmods.com").on_press(Message::OpenAuthorizedApps),
-        ]
-        .spacing(12)
-        .into()
+        if !status.is_empty() {
+            content = content.push(text(status).size(13).style(if self.signin.is_some() { style::success } else { style::muted }));
+        }
+        content = content.push(text("Automatic mod downloads require Nexus Premium.").size(13).style(style::muted));
+
+        let mut page = column![card(content).padding(28)].spacing(12);
+        if browser {
+            page = page
+                .push(space().height(Fill))
+                .push(ghost("Manage access on nexusmods.com").on_press(Message::OpenAuthorizedApps));
+        }
+        page.into()
     }
 
     fn view_home(&self) -> Element<'_, Message> {
@@ -2164,4 +2303,17 @@ fn signed_in_text(r: &SignInResult) -> String {
         t.push_str(NOT_PREMIUM_NOTE);
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_key_is_redacted_in_gui_messages() {
+        let message = Message::PersonalKeyChanged(PersonalKeyInput("test-token".into()));
+        let rendered = format!("{message:?}");
+        assert!(rendered.contains("[redacted]"));
+        assert!(!rendered.contains("test-token"));
+    }
 }

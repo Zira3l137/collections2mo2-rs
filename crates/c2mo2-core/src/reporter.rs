@@ -4,11 +4,12 @@
 //! the terminal and the GUI forwards over a channel. Every method takes `&self` and the
 //! trait is `Send + Sync`, so parallel workers report straight from their own threads.
 
-use std::io::{IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use crate::optional_mods::OptionalMod;
 use crate::util::fmt_bytes;
 
 /// Optional extras for [`Reporter::progress`].
@@ -30,6 +31,11 @@ pub trait Reporter: Send + Sync {
     fn warn(&self, msg: &str);
     /// The stage called `name` finished; `summary` is a one-line result.
     fn done(&self, name: &str, summary: &str);
+    /// Ask which optional mods to install. `None` cancels the operation.
+    /// Noninteractive implementations keep the supplied defaults.
+    fn choose_optional_mods(&self, choices: &[OptionalMod]) -> Option<Vec<bool>> {
+        Some(choices.iter().map(|choice| choice.selected).collect())
+    }
     /// Whether the user asked to stop. Long stages check this between units of work
     /// and give up with an error, so a run unwinds cleanly at the next boundary.
     fn cancelled(&self) -> bool {
@@ -88,6 +94,48 @@ impl ConsoleReporter {
 }
 
 impl Reporter for ConsoleReporter {
+    fn choose_optional_mods(&self, choices: &[OptionalMod]) -> Option<Vec<bool>> {
+        let defaults = || choices.iter().map(|choice| choice.selected).collect();
+        if !io::stdin().is_terminal() {
+            return Some(defaults());
+        }
+        self.write("Optional mods:");
+        for (i, choice) in choices.iter().enumerate() {
+            let marker = if choice.selected { 'x' } else { ' ' };
+            self.write(&format!("  {:>3}. [{marker}] {}", i + 1, choice.label));
+        }
+        loop {
+            print!("Select mod numbers (comma-separated), 'all', 'none', or 'q' to cancel [Enter keeps shown choices]: ");
+            io::stdout().flush().ok()?;
+            let mut input = String::new();
+            if io::stdin().read_line(&mut input).ok()? == 0 {
+                return None;
+            }
+            match input.trim().to_ascii_lowercase().as_str() {
+                "" => return Some(defaults()),
+                "all" => return Some(vec![true; choices.len()]),
+                "none" => return Some(vec![false; choices.len()]),
+                "q" => return None,
+                numbers => {
+                    let mut selected = vec![false; choices.len()];
+                    let valid = numbers.split(',').all(|entry| {
+                        if let Ok(n) = entry.trim().parse::<usize>() {
+                            if (1..=choices.len()).contains(&n) {
+                                selected[n - 1] = true;
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if valid {
+                        return Some(selected);
+                    }
+                    self.write("Enter the numbers shown above, separated by commas.");
+                }
+            }
+        }
+    }
+
     fn stage(&self, name: &str, total: Option<usize>) {
         let suffix = total.map(|t| format!(" ({t})")).unwrap_or_default();
         self.write(&format!("\n== {name}{suffix}"));

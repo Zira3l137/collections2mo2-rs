@@ -18,6 +18,7 @@ use c2mo2_core::ledger::Ledger;
 use c2mo2_core::manifest::{fetch_manifest, load_manifest, non_nexus_sources, summarise};
 use c2mo2_core::nexus::{CollectionRef, NexusClient, NexusError, NOT_SIGNED_IN};
 use c2mo2_core::oauth;
+use c2mo2_core::optional_mods::OptionalPolicy;
 use c2mo2_core::profile::{self, parse_resolution_arg, ProfileOptions, RenderOptions};
 use c2mo2_core::reporter::{ConsoleReporter, Reporter};
 use c2mo2_core::tools;
@@ -79,6 +80,23 @@ struct DisplayArgs {
     window: Window,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OptionalMods {
+    Ask,
+    All,
+    None,
+}
+
+impl From<OptionalMods> for OptionalPolicy {
+    fn from(value: OptionalMods) -> Self {
+        match value {
+            OptionalMods::Ask => Self::Ask,
+            OptionalMods::All => Self::All,
+            OptionalMods::None => Self::None,
+        }
+    }
+}
+
 /// Options shared by every command that installs a collection layer.
 #[derive(Args, Clone)]
 struct LayerArgs {
@@ -101,6 +119,9 @@ struct LayerArgs {
     /// An existing download store to hardlink/copy archives + .meta from first
     #[arg(long)]
     reuse_downloads: Option<PathBuf>,
+    /// Optional mods for a new layer (ask interactively; otherwise skip)
+    #[arg(long, value_enum, default_value = "ask")]
+    optional: OptionalMods,
 }
 
 impl LayerArgs {
@@ -113,6 +134,7 @@ impl LayerArgs {
             choices_overrides: self.choices_overrides.clone(),
             allow_missing: self.allow_missing,
             skip_errors: self.skip_errors,
+            optional: self.optional.into(),
         }
     }
 }
@@ -383,6 +405,9 @@ enum Command {
         /// JSON file of {"<tag>": <Vortex choices object>} for fresh-mode FOMODs
         #[arg(long)]
         choices_overrides: Option<PathBuf>,
+        /// Optional mods for the new revision (ask interactively; otherwise keep previous choices)
+        #[arg(long, value_enum, default_value = "ask")]
+        optional: OptionalMods,
     },
     /// What an instance is made of, and whether a newer revision is published
     Status {
@@ -602,7 +627,11 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
             Err(e) => fail(format!("{e:#}"), 1),
         },
         Command::Login => {
-            println!("Opening your browser to sign in to Nexus Mods...");
+            if oauth::personal_api_key_configured() {
+                println!("Checking your personal Nexus Mods API key...");
+            } else if oauth::client_id().is_some() {
+                println!("Opening your browser to sign in to Nexus Mods...");
+            }
             match api::sign_in(None, None) {
                 Ok(r) => {
                     print_signin(&r);
@@ -621,9 +650,15 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
             }
         }
         Command::Logout => {
-            api::sign_out();
+            if let Err(error) = api::sign_out() {
+                return fail(error, 1);
+            }
             println!("Signed out.");
-            println!("You can also revoke this app's access at {}", api::nexus_authorized_apps_url());
+            if oauth::personal_api_key_configured() {
+                println!("Remove NEXUS_API_KEY from your environment or .env to stop using it.");
+            } else if oauth::client_id().is_some() {
+                println!("You can also revoke this app's access at {}", api::nexus_authorized_apps_url());
+            }
             0
         }
         Command::Whoami => match api::check_signin() {
@@ -652,6 +687,7 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
                 jobs: jobs.max(1),
                 limit,
                 include_optional: !no_optional,
+                selected_optional: None,
                 json_path: None,
                 only_tags: None,
             };
@@ -864,6 +900,7 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
             skip_errors,
             purge_old,
             choices_overrides,
+            optional,
         } => {
             let to = match update::parse_to(to.as_deref()) {
                 Ok(t) => t,
@@ -880,6 +917,7 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
                 skip_errors,
                 purge_old,
                 choices_overrides,
+                optional: optional.into(),
                 confirm: Some(&ask),
                 ..UpdateOptions::new(instance)
             };

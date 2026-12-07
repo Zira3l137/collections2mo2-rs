@@ -1465,7 +1465,16 @@ pub fn load_layers(instance_dir: &Path, led: &Ledger) -> (Vec<Layer>, Vec<String
                 ));
             };
             let install: InstallFile = read_json(&install_path).map_err(|e| format!("layer {slug}@{rev}: install.json unreadable ({e:#}), skipped"))?;
-            let manifest = load_manifest(&manifest_path).map_err(|e| format!("layer {slug}@{rev}: manifest unreadable ({e:#}), skipped"))?;
+            let mut manifest = load_manifest(&manifest_path).map_err(|e| format!("layer {slug}@{rev}: manifest unreadable ({e:#}), skipped"))?;
+            if let Some(path) = record
+                .files
+                .get("optional-mods")
+                .and_then(|p| instance_path(instance_dir, p))
+                .filter(|p| p.exists())
+            {
+                let selected = read_json(&path).map_err(|e| format!("layer {slug}@{rev}: optional mod choices unreadable ({e:#}), skipped"))?;
+                crate::optional_mods::retain_selected(&mut manifest, &selected);
+            }
             // A failed entry has no usable folder; listing it would add a phantom mod.
             let entries = install.entries.into_iter().filter(|e| !e.failed()).collect();
             Ok((manifest, manifest_path, install_path, entries))

@@ -42,13 +42,13 @@ folder. `api::init_data_dir`, called once at start-up by both binaries, picks it
 
 ## Releases
 
-Pushing a tag matching `v*` (e.g. `v0.3.0`) triggers `.github/workflows/release.yml`. A
+Pushing a tag matching `v*` (e.g. `v0.1.0`) triggers `.github/workflows/release.yml`. A
 Linux job runs the tests and packs `c2mo2-<tag>-linux-x64.tar.gz`; the Windows job runs
 `cargo fmt --check`, clippy with `-D warnings`, the test suite and the secrets sweep,
 builds both executables, copies them with `LICENSE` and `NOTICES.md` into
 `dist/c2mo2-gui/`, optionally signs them (below), zips the folder as
 `c2mo2-gui-<tag>-windows-x64.zip`, and publishes a GitHub release with both archives. A tag
-containing a hyphen (e.g. `v0.3.0-rc1`) is published as a prerelease.
+containing a hyphen (e.g. `v0.1.0-rc1`) is published as a prerelease.
 
 Until signing is switched on the executables are unsigned; Windows SmartScreen will warn
 on first launch ("Windows protected your PC"). Click "More info" -> "Run anyway" to
@@ -94,7 +94,7 @@ One-time setup, in order (the Foundation's terms are at <https://signpath.org/te
    must already have released the binary it wants signed (it has). Reports put turnaround
    at about a week.
 4. **Install the SignPath GitHub App** (<https://github.com/apps/signpath>) on
-   `spooknik/collections2mo2`; it is how SignPath verifies that a signing request really
+   `Zira3l137/collections2mo2-rs`; it is how SignPath verifies that a signing request really
    came from a workflow run in this repository. **Then, in the SignPath organisation you
    are given:** add the predefined GitHub.com trusted build system and link it to the
    project; create a project with slug
@@ -125,8 +125,8 @@ prescribed by the terms; update the roster if the team grows):
 Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 [SignPath Foundation](https://signpath.org).
 
-- Committers and reviewers: [spooknik](https://github.com/spooknik)
-- Approvers: [spooknik](https://github.com/spooknik)
+- Committers and reviewers: [Zira3l137](https://github.com/Zira3l137)
+- Approvers: [Zira3l137](https://github.com/Zira3l137)
 
 This program will not transfer any information to other networked systems unless
 specifically requested by the user or the person installing or operating it. It talks to

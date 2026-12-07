@@ -21,7 +21,7 @@ use crate::create::{self, migrate_legacy_instance, Paths};
 use crate::game_version::{self, VersionStatus};
 use crate::installer::rmtree;
 use crate::ledger::{self, Ledger, SkippedMod};
-use crate::nexus::{CollectionRef, NexusClient, NexusError};
+use crate::nexus::{CollectionRef, NexusClient, NexusError, NexusResult};
 use crate::oauth;
 use crate::reporter::{NullReporter, Reporter};
 use crate::sevenzip;
@@ -92,16 +92,6 @@ pub fn nexus_authorized_apps_url() -> &'static str {
     oauth::AUTHORIZED_APPS_URL
 }
 
-/// Where pre-0.2 releases kept a personal API key. Public apps may not use personal
-/// keys, so the entry is only ever deleted now.
-pub fn forget_legacy_api_key() {
-    for service in ["collections2mo2", "collections2wabbajack"] {
-        if let Ok(entry) = keyring::Entry::new(service, "nexus-api-key") {
-            let _ = entry.delete_credential();
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInResult {
     pub name: String,
@@ -116,6 +106,13 @@ pub fn has_saved_signin() -> bool {
 /// Run the browser sign-in and confirm the account with Nexus. Setting `cancel` abandons
 /// the wait with [`ApiError::Cancelled`].
 pub fn sign_in(open_url: Option<&dyn Fn(&str)>, cancel: Option<&AtomicBool>) -> ApiResult<SignInResult> {
+    if let Some(key) = oauth::personal_api_key() {
+        key.map_err(|e| ApiError::msg(e.to_string()))?;
+        return check_signin();
+    }
+    if oauth::client_id().is_none() && has_saved_signin() {
+        return check_signin();
+    }
     if let Err(e) = oauth::login(open_url, cancel) {
         let text = e.to_string();
         return Err(if text.contains("cancelled") {
@@ -124,38 +121,78 @@ pub fn sign_in(open_url: Option<&dyn Fn(&str)>, cancel: Option<&AtomicBool>) -> 
             ApiError::msg(text)
         });
     }
-    forget_legacy_api_key();
     check_signin()
 }
 
-pub fn sign_out() {
-    oauth::sign_out(true);
-    forget_legacy_api_key();
+/// Verify a pasted key before activating it. The boolean indicates whether the
+/// operating system saved it for future sessions.
+pub fn sign_in_with_personal_key(key: &str) -> ApiResult<(SignInResult, bool)> {
+    if oauth::client_id().is_some() || oauth::personal_api_key_configured() {
+        return Err(ApiError::msg("Use the configured Nexus Mods sign-in for this build."));
+    }
+    let key = oauth::parse_personal_api_key(key).map_err(|error| ApiError::msg(error.to_string()))?;
+    let account = validate_signin(oauth::NexusAuth::PersonalApiKey(key.clone())).map_err(personal_signin_error)?;
+    let stored = oauth::remember_personal_key(key);
+    Ok((account, stored))
 }
 
-/// `GET /v1/users/validate.json`: does Nexus accept the sign-in, and is the account
-/// Premium? A rejected sign-in is cleared so the next start goes straight to Sign in.
+pub fn sign_out() -> ApiResult<()> {
+    if oauth::client_id().is_none() {
+        oauth::forget_personal_key().map_err(|_| ApiError::msg("Could not remove the saved key from the system credential store."))?;
+    } else {
+        oauth::sign_out(true);
+    }
+    Ok(())
+}
+
+fn personal_signin_error(error: NexusError) -> ApiError {
+    match error {
+        NexusError::AuthRequired(_) => ApiError::msg("Nexus Mods rejected the personal API key. Copy the key from your Nexus Mods API Access page."),
+        other => signin_request_error(other),
+    }
+}
+
+fn signin_request_error(error: NexusError) -> ApiError {
+    ApiError::msg(format!("Could not verify your Nexus Mods account: {error}"))
+}
+
+/// Verify the active credential and discard a revoked saved sign-in.
 pub fn check_signin() -> ApiResult<SignInResult> {
     let auth = oauth::default_auth().ok_or_else(|| ApiError::msg("Not signed in to Nexus Mods."))?;
-    let client = NexusClient::new(Some(auth.clone()));
-    let body = match client.get_v1_json("/v1/users/validate.json", 1) {
-        Ok(b) => b,
-        Err(NexusError::AuthRequired(_)) => {
-            sign_out();
-            return Err(ApiError::msg("Nexus Mods no longer accepts this sign-in; sign in again."));
+    let personal = matches!(auth, oauth::NexusAuth::PersonalApiKey(_));
+    match validate_signin(auth) {
+        Err(error) if personal => {
+            if error.is_auth() && !oauth::personal_api_key_configured() {
+                let _ = oauth::forget_personal_key();
+            }
+            Err(personal_signin_error(error))
         }
-        Err(e) => return Err(ApiError::msg(format!("Could not reach Nexus Mods: {e}"))),
+        Err(NexusError::AuthRequired(_)) => {
+            oauth::sign_out(false);
+            Err(ApiError::msg("Nexus Mods no longer accepts this sign-in. Sign in again."))
+        }
+        Err(error) => Err(signin_request_error(error)),
+        Ok(account) => Ok(account),
+    }
+}
+
+fn validate_signin(auth: oauth::NexusAuth) -> NexusResult<SignInResult> {
+    let bearer = match &auth {
+        oauth::NexusAuth::Bearer(auth) => Some(auth.clone()),
+        oauth::NexusAuth::PersonalApiKey(_) => None,
     };
-    let tokens = auth.tokens();
+    let client = NexusClient::new(Some(auth));
+    let body = client.get_v1_json("/v1/users/validate.json", 1)?;
+    let tokens = bearer.map(|auth| auth.tokens());
     let mut name = body.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("?").to_string();
     if name == "?" {
-        if let Some(u) = tokens.username() {
+        if let Some(u) = tokens.as_ref().and_then(|tokens| tokens.username()) {
             name = u;
         }
     }
     let is_premium = match body.get("is_premium") {
         Some(v) => v.as_bool().unwrap_or(false),
-        None => tokens.is_premium().unwrap_or(false),
+        None => tokens.and_then(|tokens| tokens.is_premium()).unwrap_or(false),
     };
     Ok(SignInResult { name, is_premium })
 }
