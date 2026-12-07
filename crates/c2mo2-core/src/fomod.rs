@@ -126,7 +126,9 @@ fn decode(raw: &[u8]) -> String {
     let text = if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]) {
         let le = raw[0] == 0xff;
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| {
                 if le {
                     u16::from_le_bytes([c[0], c[1]])

@@ -13,6 +13,19 @@ use serde::{Deserialize, Serialize};
 /// bottleneck rather than syscall overhead.
 pub const IO_CHUNK: usize = 1 << 20;
 
+/// Set a file's modification time (std's `File::set_modified`; the file must be writable).
+pub fn set_mtime(path: &Path, modified: std::time::SystemTime) -> io::Result<()> {
+    File::options().write(true).open(path)?.set_modified(modified)
+}
+
+/// Give `to` the modification time of `from_meta`. Best effort: a failure leaves the
+/// file with its current time.
+pub fn copy_mtime(to: &Path, from_meta: &fs::Metadata) {
+    if let Ok(t) = from_meta.modified() {
+        let _ = set_mtime(to, t);
+    }
+}
+
 /// MD5 of a file as lowercase hex, streamed in 1 MiB chunks.
 pub fn md5_file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
@@ -343,6 +356,19 @@ pub fn py_repr_list<S: AsRef<str>>(items: &[S]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_mtime_carries_the_source_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"y").unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        super::set_mtime(&a, old).unwrap();
+        super::copy_mtime(&b, &std::fs::metadata(&a).unwrap());
+        assert_eq!(std::fs::metadata(&b).unwrap().modified().unwrap(), old);
+    }
+
     #[test]
     fn py_repr_matches_python() {
         use super::{py_repr, py_repr_list};

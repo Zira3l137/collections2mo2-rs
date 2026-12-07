@@ -250,7 +250,7 @@ pub fn copy_tree(src: &Path, dst: &Path, rep: Option<&dyn Reporter>) -> Result<C
                 let _ = fs::set_permissions(&to, p);
             }
             fs::copy(&from, &to).with_context(|| format!("copying {}", from.display()))?;
-            let _ = filetime::set_file_mtime(&to, filetime::FileTime::from_last_modification_time(&src_meta));
+            crate::util::copy_mtime(&to, &src_meta);
             copied.fetch_add(1, Ordering::Relaxed);
             bytes.fetch_add(*len, Ordering::Relaxed);
         }

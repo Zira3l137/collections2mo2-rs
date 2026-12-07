@@ -267,13 +267,14 @@ fn member_wanted(name: &str, members: Option<&[String]>) -> bool {
     }
 }
 
-fn zip_mtime(dt: zip::DateTime) -> Option<filetime::FileTime> {
+fn zip_mtime(dt: zip::DateTime) -> Option<std::time::SystemTime> {
     use chrono::{NaiveDate, TimeZone};
     let date = NaiveDate::from_ymd_opt(dt.year() as i32, dt.month() as u32, dt.day() as u32)?;
     let naive = date.and_hms_opt(dt.hour() as u32, dt.minute() as u32, dt.second() as u32)?;
     // Zip timestamps are local time, as 7-Zip interprets them.
     let local = chrono::Local.from_local_datetime(&naive).earliest()?;
-    Some(filetime::FileTime::from_unix_time(local.timestamp(), 0))
+    let secs = u64::try_from(local.timestamp()).ok()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
 }
 
 fn extract_zip(path: &Path, dest: &Path, members: Option<&[String]>) -> Result<()> {
@@ -313,7 +314,7 @@ fn extract_zip(path: &Path, dest: &Path, members: Option<&[String]>) -> Result<(
             io::Write::flush(&mut w)?;
         }
         if let Some(mt) = f.last_modified().and_then(zip_mtime) {
-            let _ = filetime::set_file_mtime(&out, mt);
+            let _ = crate::util::set_mtime(&out, mt);
         }
     }
     Ok(())

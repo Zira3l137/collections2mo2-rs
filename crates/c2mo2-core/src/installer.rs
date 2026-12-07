@@ -211,7 +211,7 @@ fn place_file(src: &Path, target: &Path, last_use: bool) -> std::io::Result<()> 
     // fs::copy keeps permissions but not mtime; `update` relies on mod files being
     // older than their install record, as extraction leaves them.
     if let Ok(meta) = fs::metadata(src) {
-        let _ = filetime::set_file_mtime(target, filetime::FileTime::from_last_modification_time(&meta));
+        crate::util::copy_mtime(target, &meta);
     }
     Ok(())
 }
