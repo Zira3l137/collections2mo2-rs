@@ -259,6 +259,21 @@ Yes. Drop them into `mods/` (or install them through MO2 itself) - `c2mo2` only 
 ownership of the mods it installed, so anything else is treated as yours and keeps its
 position in `modlist.txt` across `add`, `remove`, and `update`.
 
+The collections' own mods are different: `add`, `remove` and `update` rebuild their
+order from the collections every time, so moving one of them by hand in MO2 does not
+last. Put your own changes in your own mods instead.
+
+## Mods sat under the wrong separator, or above the DLC rows
+
+Before 0.2.4 each separator was written *below* its group in Mod Organizer's list. Every
+group therefore seemed to belong to the separator above it, and the first group had
+none. The rows MO2 adds for DLC and Creation Club content were also put back beside
+their old neighbours, which could land them between mods once the order changed. Now
+every separator heads its own group, an added collection's mods sit under that
+collection's separator, and MO2's DLC, Creation Club and Unmanaged rows always stay at
+the top of the list. Existing instances are fixed the next time `add`, `remove`,
+`update` or `profile-instance` renders the profile.
+
 ## A FOMOD mod installed with settings I didn't choose
 
 For mods where Vortex recorded no FOMOD answers ("fresh install" mode - the curator

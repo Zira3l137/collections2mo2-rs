@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Write each separator above its mods in Mod Organizer, not below them. Every mod sat
+  under the wrong separator and the first group had none. An added collection's mods
+  now sit under that collection's separator.
+- Keep MO2's own DLC, Creation Club and Unmanaged rows at the top of the mod list when
+  the profile is rendered again. They used to be put back beside their old neighbours
+  and could end up between mods.
+
 - Credit spooknik for the original Python project and report the Rust version from
   Cargo, aligned with this repository’s `v0.1.0` tag.
 - Let users choose optional collection mods in the GUI and CLI before installation.

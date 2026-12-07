@@ -1,6 +1,6 @@
 # collections2mo2-rs
 
-`collections2mo2-rs` is **Zira3l137’s Rust rewrite** of the original Python
+`collections2mo2-rs` is a **Rust rewrite** of the original Python
 [collections2mo2 by spooknik](https://github.com/spooknik/collections2mo2). Spooknik
 created the original tool and its workflow for converting Nexus Mods collections into
 portable Mod Organizer 2 instances. This repository maintains the Rust CLI (`c2mo2`)

@@ -8,8 +8,12 @@
 //! Layered instances follow these rules:
 //!
 //! - **mod order**: base layer block (phase separators), then each add-on's block in the
-//!   order it was added, each behind its own separator. `modRules` resolve across the
-//!   union of every layer's mods, so an add-on's rule can order itself against a base mod.
+//!   order it was added, each behind its own separator. A separator takes the priority
+//!   just below its group's first mod, so MO2 shows it heading the group. `modRules`
+//!   resolve across the union of every layer's mods, so an add-on's rule can order
+//!   itself against a base mod.
+//! - **MO2's own rows** (`DLC: `, `Creation Club: `, `Unmanaged: `) stay at the lowest
+//!   priority, in the order MO2 left them.
 //! - **tool mods**: companion mods `tools install` put in `mods/` (owner `tool:<id>`) go
 //!   right after every layer's block.
 //! - **user mods**: folders the ledger does not own keep their position relative to their
@@ -49,9 +53,10 @@ pub const PLUGIN_EXTS: [&str; 3] = [".esp", ".esm", ".esl"];
 pub const DEFAULT_MO2_VERSION: &str = "2.5.2";
 const OPTIONAL_PHASE: i64 = 666;
 
-/// `modlist.txt` rows MO2 writes for itself (DLCs, Creation Club plugins). They belong
-/// to no layer, and re-rendering has to leave them where MO2 put them.
-pub const MO2_PSEUDO_PREFIXES: [&str; 2] = ["DLC: ", "Creation Club: "];
+/// `modlist.txt` rows MO2 writes for itself (DLCs, Creation Club content, plugins
+/// installed straight into the game's Data folder). They belong to no layer and stay
+/// at the lowest priority, above every mod in MO2's list, in the order MO2 put them.
+pub const MO2_PSEUDO_PREFIXES: [&str; 3] = ["DLC: ", "Creation Club: ", "Unmanaged: "];
 
 fn is_pseudo(name: &str) -> bool {
     MO2_PSEUDO_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -396,30 +401,30 @@ pub struct ProfileItem {
     pub phase: i64,
 }
 
-/// Ascending-priority mod list with a separator after each run of mods. `sep_names[i]`
-/// is the separator entry `i` belongs under (empty: none). A group split into several
-/// runs by a rule gets one separator, after its first run.
+/// Ascending-priority mod list with a separator before each group of mods.
+///
+/// `sep_names[i]` is the separator entry `i` belongs under (empty: none). Mod Organizer
+/// lists mods lowest priority first, top to bottom, and a separator heads the mods
+/// below it, so the separator needs a lower priority than its group: it goes in front
+/// of the group's first run. A group split into several runs by a rule keeps its one
+/// separator; the later runs sit in whichever section the rule put them in.
 pub fn build_items_with_separators(entries: &[InstallEntry], order_idx: &[usize], sep_names: &[String], add_separators: bool) -> Vec<ProfileItem> {
     let mut items = Vec::with_capacity(order_idx.len() + 16);
     let mut used: HashSet<String> = HashSet::new();
-    let mut run: Option<(String, i64)> = None;
-    let mut close = |items: &mut Vec<ProfileItem>, name: &str, phase: i64| {
-        if add_separators && !name.is_empty() && used.insert(name.to_string()) {
-            items.push(ProfileItem {
-                kind: ItemKind::Separator,
-                name: name.to_string(),
-                entry_idx: None,
-                phase,
-            });
-        }
-    };
+    let mut current: Option<&str> = None;
     for &idx in order_idx {
-        let sep = &sep_names[idx];
+        let sep = sep_names[idx].as_str();
         let phase = entries[idx].phase;
-        if let Some((run_sep, run_phase)) = &run {
-            if run_sep != sep {
-                close(&mut items, run_sep, *run_phase);
+        if current != Some(sep) {
+            if add_separators && !sep.is_empty() && used.insert(sep.to_string()) {
+                items.push(ProfileItem {
+                    kind: ItemKind::Separator,
+                    name: sep.to_string(),
+                    entry_idx: None,
+                    phase,
+                });
             }
+            current = Some(sep);
         }
         items.push(ProfileItem {
             kind: ItemKind::Mod,
@@ -427,10 +432,6 @@ pub fn build_items_with_separators(entries: &[InstallEntry], order_idx: &[usize]
             entry_idx: Some(idx),
             phase,
         });
-        run = Some((sep.clone(), phase));
-    }
-    if let Some((run_sep, run_phase)) = run {
-        close(&mut items, &run_sep, run_phase);
     }
     items
 }
@@ -1902,13 +1903,18 @@ pub fn render_instance(instance_dir: &Path, led: &mut Ledger, opts: &RenderOptio
     let old_rows = read_marked_lines(&modlist_path);
     let old_ascending: Vec<String> = old_rows.iter().rev().map(|(_, n)| n.clone()).collect();
     let old_marker: HashMap<&str, &str> = old_rows.iter().map(|(m, n)| (n.as_str(), m.as_str())).collect();
-    // Kept: the user's own folders and MO2's DLC/Creation Club rows. Anything else the
-    // old modlist names belonged to a layer that has since gone.
-    let mut preserved: Vec<String> = old_ascending.iter().filter(|n| user_set.contains(n) || is_pseudo(n)).cloned().collect();
+    // Kept: the user's own folders, back beside their old neighbours, and MO2's own
+    // rows (DLC, Creation Club, Unmanaged), always at the lowest priority: spliced by
+    // neighbour they could land in the middle of the list once its order changed.
+    // Anything else the old modlist names belonged to a layer that has since gone.
+    let pseudo: Vec<String> = old_ascending.iter().filter(|n| is_pseudo(n)).cloned().collect();
+    let old_mods: Vec<String> = old_ascending.iter().filter(|n| !is_pseudo(n)).cloned().collect();
+    let mut preserved: Vec<String> = old_mods.iter().filter(|n| user_set.contains(n)).cloned().collect();
     // A user mod new to the profile goes in at top priority.
     preserved.extend(user_folders.iter().filter(|n| !old_marker.contains_key(n.as_str())).cloned());
 
-    let final_names = splice_preserved(&managed_names, &old_ascending, &preserved);
+    let mut final_names = pseudo;
+    final_names.extend(splice_preserved(&managed_names, &old_mods, &preserved));
     let markers: HashMap<&str, &str> = managed_rows.iter().map(|(m, n)| (n.as_str(), m.as_str())).collect();
     let rows: Vec<(String, String)> = final_names
         .iter()
@@ -2387,11 +2393,25 @@ mod tests {
     }
 
     #[test]
-    fn separators_after_runs() {
-        let entries = vec![entry("A", "", 0, &[]), entry("B", "", 1, &[])];
-        let items = build_profile_order(&entries, &[0, 1], true);
+    fn separators_head_their_mods() {
+        // Lowest priority first: a separator sits right above its group in MO2.
+        let entries = vec![entry("A", "", 0, &[]), entry("B", "", 1, &[]), entry("C", "", 1, &[])];
+        let items = build_profile_order(&entries, &[0, 1, 2], true);
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["A", &separator_name(0), "B", &separator_name(1)]);
+        assert_eq!(names, [&separator_name(0), "A", &separator_name(1), "B", "C"]);
+        // modlist.txt is highest priority first: each separator is below its mods in the file.
+        let text = render_modlist(&items, &entries, false, "Fallout4");
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(rows, ["+C", "+B", &format!("-{}", separator_name(1)), "+A", &format!("-{}", separator_name(0))]);
+    }
+
+    #[test]
+    fn a_group_split_by_a_rule_keeps_one_separator_in_front() {
+        let entries = vec![entry("A", "", 0, &[]), entry("B", "", 1, &[]), entry("C", "", 0, &[])];
+        let names: Vec<String> = entries.iter().map(|e| separator_name(e.phase)).collect();
+        let items = build_items_with_separators(&entries, &[0, 1, 2], &names, true);
+        let got: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(got, [&separator_name(0), "A", &separator_name(1), "B", "C"]);
     }
 
     #[test]
@@ -2420,6 +2440,87 @@ mod tests {
             vec![("Z.esp".to_string(), true), ("Y.esp".to_string(), false), ("X.esp".to_string(), true)]
         );
         assert_eq!((p.in_manifest, p.extra), (2, 1));
+    }
+
+    /// An instance with a base layer (phases 1 and 2) and an add-on, as `add` leaves it.
+    fn layered_instance(dir: &Path) -> Ledger {
+        let layer = |slug: &str, name: &str, mods: &[(&str, i64)]| {
+            let c2 = dir.join("c2mo2");
+            fs::create_dir_all(&c2).unwrap();
+            write_json(
+                &c2.join(format!("{slug}.json")),
+                &json!({"info": {"name": name, "domainName": "skyrimspecialedition"}, "mods": []}),
+            )
+            .unwrap();
+            let entries: Vec<InstallEntry> = mods.iter().map(|(f, phase)| entry(f, "", *phase, &[])).collect();
+            write_json(&c2.join(format!("{slug}.install.json")), &json!({"entries": entries})).unwrap();
+            for (f, _) in mods {
+                fs::create_dir_all(dir.join("mods").join(f)).unwrap();
+            }
+            ledger::Layer {
+                slug: slug.into(),
+                revision: 1,
+                name: name.into(),
+                profile: "Default".into(),
+                manifest: format!("c2mo2/{slug}.json"),
+                files: [("install".to_string(), format!("c2mo2/{slug}.install.json"))].into(),
+                ..Default::default()
+            }
+        };
+        let mut led = Ledger::new(dir);
+        led.data.game.mo2_name = Some("SkyrimSE".into());
+        led.data.layers.push(layer("base", "Base", &[("A", 1), ("B", 1), ("C", 2)]));
+        led.data.layers.push(layer("addon", "Add On", &[("D", 0)]));
+        led
+    }
+
+    fn render(dir: &Path, led: &mut Ledger) -> Vec<String> {
+        let opts = RenderOptions {
+            keep_inis: true,
+            ..Default::default()
+        };
+        render_instance(dir, led, &opts, &crate::reporter::NullReporter).unwrap();
+        let text = fs::read_to_string(dir.join("profiles/Default/modlist.txt")).unwrap();
+        // Lowest priority first, the way MO2's list reads top to bottom.
+        let mut rows: Vec<String> = text.lines().skip(1).map(str::to_string).collect();
+        rows.reverse();
+        rows
+    }
+
+    #[test]
+    fn every_mod_sits_under_its_own_separator_and_dlc_rows_stay_on_top() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut led = layered_instance(dir);
+        fs::create_dir_all(dir.join("mods/My Mod")).unwrap();
+        // The modlist MO2 saved after the user moved things around: a DLC row ended up
+        // between mods, and the user's own mod sits right after A.
+        let profile = dir.join("profiles/Default");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(
+            profile.join("modlist.txt"),
+            "# header\n+D\n-Add On_separator\n+C\n*DLC: Dawnguard\n-Phase 2_separator\n+B\n+My Mod\n+A\n-Phase 1_separator\n*DLC: HearthFires\n*DLC: Dragonborn\n",
+        )
+        .unwrap();
+        let p1 = separator_name(1);
+        let p2 = separator_name(2);
+        let addon = layer_separator_name("Add On", "addon");
+        assert_eq!(
+            render(dir, &mut led),
+            [
+                "*DLC: Dragonborn",
+                "*DLC: HearthFires",
+                "*DLC: Dawnguard",
+                &format!("-{p1}"),
+                "+A",
+                "+My Mod",
+                "+B",
+                &format!("-{p2}"),
+                "+C",
+                &format!("-{addon}"),
+                "+D",
+            ]
+        );
     }
 
     #[test]
