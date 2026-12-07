@@ -157,6 +157,7 @@ impl NexusClient {
     }
 
     fn api_request(&self, method: reqwest::Method, url: &str) -> reqwest::blocking::RequestBuilder {
+        tracing::debug!(%method, url = %crate::logging::redact_url(url), "Nexus request");
         let mut req = self.http.request(method, url).header("Accept", "application/json");
         if is_api_request(url) {
             if let Some(key) = &self.api_key {
@@ -171,13 +172,17 @@ impl NexusClient {
     pub fn graphql(&self, query: &str, variables: Value) -> NexusResult<Value> {
         let resp = self
             .api_request(reqwest::Method::POST, GRAPHQL_URL)
-            .json(&json!({"query": query, "variables": variables}))
+            .json(&json!({"query": query, "variables": &variables}))
             .send()?;
         if resp.status().as_u16() == 401 {
             return Err(NexusError::AuthRequired("Nexus API rejected the request: authentication required".into()));
         }
-        let body: Value = resp.error_for_status()?.json()?;
+        if !resp.status().is_success() {
+            return Err(refused(resp, "GraphQL query"));
+        }
+        let body: Value = resp.json()?;
         if let Some(errors) = body.get("errors").filter(|e| !e.is_null() && e.as_array().is_none_or(|a| !a.is_empty())) {
+            tracing::warn!(%errors, variables = %variables, "GraphQL errors");
             return Err(NexusError::Api(format!("GraphQL errors: {errors}")));
         }
         Ok(body.get("data").cloned().unwrap_or(Value::Null))
@@ -294,7 +299,10 @@ impl NexusClient {
         if resp.status().as_u16() == 401 {
             return Err(NexusError::AuthRequired("Nexus rejected the sign-in (401)".into()));
         }
-        let body: Value = resp.error_for_status()?.json()?;
+        if !resp.status().is_success() {
+            return Err(refused(resp, "collection download link"));
+        }
+        let body: Value = resp.json()?;
         if let Some(uri) = body.pointer("/download_links/0/URI").and_then(|v| v.as_str()) {
             return Ok(uri.to_string());
         }
@@ -309,7 +317,11 @@ impl NexusClient {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut resp = self.download_http().get(url).send()?.error_for_status()?;
+        let resp = self.download_http().get(url).send().map_err(|e| NexusError::Http(e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(refused(resp, "download"));
+        }
+        let mut resp = resp;
         let tmp = dest.with_extension("part");
         {
             let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&tmp)?);
@@ -342,6 +354,7 @@ impl NexusClient {
                 Ok(r) => r,
                 Err(e) if e.is_connect() || e.is_timeout() || e.is_request() => {
                     attempt += 1;
+                    tracing::warn!(path, attempt, max_retries, error = %e, "Nexus connection error");
                     if attempt > max_retries {
                         return Err(NexusError::Api(format!("connection error fetching {path}: {e}")));
                     }
@@ -354,14 +367,16 @@ impl NexusClient {
             match status {
                 401 => return Err(NexusError::AuthRequired("Nexus rejected the sign-in (401)".into())),
                 403 => {
-                    return Err(NexusError::AuthRequired(
-                        "Nexus rejected the request (403): a Premium account is required for file downloads".into(),
-                    ))
+                    let detail = refused(resp, "Nexus API");
+                    return Err(NexusError::AuthRequired(format!(
+                        "Nexus rejected the request (403): a Premium account is required for file downloads ({detail})"
+                    )));
                 }
                 429 => {
                     attempt += 1;
+                    tracing::warn!(path, attempt, max_retries, "Nexus rate limit (429)");
                     if attempt > max_retries {
-                        return Err(resp.error_for_status().unwrap_err().into());
+                        return Err(refused(resp, "Nexus rate limit"));
                     }
                     let delay = resp
                         .headers()
@@ -374,13 +389,15 @@ impl NexusClient {
                 }
                 s if s >= 500 => {
                     attempt += 1;
+                    tracing::warn!(path, attempt, max_retries, status = s, "Nexus server error");
                     if attempt > max_retries {
-                        return Err(resp.error_for_status().unwrap_err().into());
+                        return Err(refused(resp, "Nexus API"));
                     }
                     std::thread::sleep(Duration::from_secs(1 << attempt));
                     continue;
                 }
-                _ => return Ok(resp.error_for_status()?.json()?),
+                s if !(200..300).contains(&s) => return Err(refused(resp, "Nexus API")),
+                _ => return Ok(resp.json()?),
             }
         }
     }
@@ -419,6 +436,21 @@ impl NexusClient {
             truncate(&body.to_string(), 300)
         )))
     }
+}
+
+/// The error for a refused response, saying why: status, URL and what the server
+/// answered (Nexus puts a `message` in its JSON). The whole body goes to the log.
+fn refused(resp: reqwest::blocking::Response, what: &str) -> NexusError {
+    let status = resp.status();
+    let url = crate::logging::redact_url(resp.url().as_str());
+    let body = resp.text().unwrap_or_default();
+    tracing::warn!(%status, url = %url, body = %truncate(body.trim(), 2000), "{what} refused");
+    let reason = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| truncate(body.trim().lines().next().unwrap_or(""), 200));
+    let reason = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+    NexusError::Api(format!("{what}: HTTP {status} from {url}{reason}"))
 }
 
 pub(crate) fn truncate(s: &str, n: usize) -> String {

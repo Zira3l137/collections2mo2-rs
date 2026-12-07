@@ -248,6 +248,8 @@ pub enum Message {
     RetryLayer(usize),
     LaunchMo2,
     OpenFolder,
+    /// Open the folder that holds the log file.
+    OpenLogFolder,
     // manage
     OpenManage(String),
     ManagePath(String),
@@ -402,6 +404,8 @@ struct Manage {
     action: Option<Action>,
     /// Whether an action has run since the page was opened; the panel shows from then on.
     ran: bool,
+    /// Whether the last action failed; the page then points at the log file.
+    failed: bool,
     auto_loaded: bool,
 }
 
@@ -711,6 +715,7 @@ impl App {
                         Task::none()
                     }
                     Err(e) => {
+                        tracing::warn!("sign-in check failed: {e}");
                         self.signin = None;
                         self.signin_status = e.to_string();
                         if self.page != Page::SignIn {
@@ -753,7 +758,10 @@ impl App {
                         }
                         self.signin = Some(account);
                     }
-                    Err(error) => self.signin_status = error.to_string(),
+                    Err(error) => {
+                        tracing::warn!("sign-in with a personal API key failed: {error}");
+                        self.signin_status = error.to_string();
+                    }
                 }
                 Task::none()
             }
@@ -807,6 +815,7 @@ impl App {
                         self.w.summary = Some(s);
                     }
                     Err(e) => {
+                        tracing::error!(url = %self.w.url, "could not fetch the collection: {e}");
                         self.w.fetch_status = e.to_string();
                         self.w.summary = None;
                     }
@@ -905,6 +914,7 @@ impl App {
                 let w = &mut self.w;
                 w.panel.finish();
                 if code == 0 {
+                    tracing::info!("create run finished");
                     w.outcome = Some(RunOutcome::Succeeded);
                     w.panel.set_complete(true);
                     if let Some(inst) = w.instance_path() {
@@ -918,11 +928,13 @@ impl App {
                         format!("Done, but {} mod(s) were skipped -- see below.", w.skipped.len())
                     };
                 } else if cancelled {
+                    tracing::warn!(code, "create run cancelled");
                     w.outcome = Some(RunOutcome::Cancelled);
                     w.panel.set_complete(false);
                     w.panel.stage_line = "Cancelled.".into();
                     w.panel.log_line(Level::Info, "cancelled by user");
                 } else {
+                    tracing::error!(code, "create run failed");
                     w.outcome = Some(RunOutcome::Failed);
                     w.panel.set_complete(false);
                     w.panel.stage_line = "Did not finish -- see the log above.".into();
@@ -1018,6 +1030,15 @@ impl App {
                 }
                 Task::none()
             }
+            Message::OpenLogFolder => {
+                if let Some(dir) = c2mo2_core::logging::path().and_then(Path::parent) {
+                    if let Err(e) = api::open_folder(dir) {
+                        let panel = if self.page == Page::Manage { &mut self.m.panel } else { &mut self.w.panel };
+                        panel.log_line(Level::Error, e.to_string());
+                    }
+                }
+                Task::none()
+            }
 
             // -- manage
             Message::OpenManage(path) => {
@@ -1056,6 +1077,7 @@ impl App {
                         self.m.summary = Some(s);
                     }
                     Err(e) => {
+                        tracing::error!("could not load the instance: {e}");
                         self.m.status = e.to_string();
                         self.m.summary = None;
                     }
@@ -1294,6 +1316,12 @@ impl App {
                 self.m.panel.finish();
                 self.m.panel.set_complete(result.is_ok());
                 let title = action.title();
+                self.m.failed = result.is_err() && !cancelled;
+                match (&result, cancelled) {
+                    (_, true) => tracing::warn!("{title}: cancelled by user"),
+                    (Ok(()), _) => tracing::info!("{title}: ok"),
+                    (Err(e), _) => tracing::error!("{title} failed: {e}"),
+                }
                 match (&result, cancelled) {
                     (_, true) => self.m.panel.log_line(Level::Info, format!("{title}: cancelled by user")),
                     (Ok(()), _) => self.m.panel.log_line(Level::Info, format!("{title}: ok")),
@@ -1356,6 +1384,7 @@ impl App {
         }
         self.m.panel.reset(Some(action.title()));
         self.m.ran = true;
+        self.m.failed = false;
         self.m.action = Some(action.clone());
         let rep = self.start_job();
         Task::perform(blocking(move || f(&rep)), move |r| Message::ActionFinished(action.clone(), r))
@@ -2128,6 +2157,11 @@ impl App {
                 style::WARNING,
             ));
         }
+        if matches!(w.outcome, Some(RunOutcome::Failed | RunOutcome::Cancelled)) {
+            if let Some(hint) = log_hint() {
+                col = col.push(hint);
+            }
+        }
         let mut buttons = row![].spacing(10).align_y(Center);
         if running {
             let cancelling = self.job.as_ref().is_some_and(|j| j.cancelled());
@@ -2180,6 +2214,11 @@ impl App {
         let Some(s) = &m.summary else {
             if m.ran {
                 col = col.push(m.panel.view());
+            }
+            if m.failed {
+                if let Some(hint) = log_hint() {
+                    col = col.push(hint);
+                }
             }
             return col.height(Fill).into();
         };
@@ -2350,6 +2389,11 @@ impl App {
         }
         if m.ran {
             col = col.push(container(m.panel.view()).height(Length::Fixed(380.0)));
+            if m.failed {
+                if let Some(hint) = log_hint() {
+                    col = col.push(hint);
+                }
+            }
         }
         scroll(col).into()
     }
@@ -2402,6 +2446,27 @@ fn label_owned<'a>(t: String) -> Text<'a> {
 
 fn hint<'a>(t: impl text::IntoFragment<'a>) -> Text<'a> {
     text(t).size(13).style(style::muted)
+}
+
+/// Where the log file is, with a button that opens its folder; `None` when logging is off.
+fn log_hint<'a>() -> Option<Element<'a, Message>> {
+    let path = c2mo2_core::logging::path()?;
+    Some(
+        container(
+            row![
+                text(format!("The full error details are in the log file:\n{}", path.display()))
+                    .size(13)
+                    .width(Fill),
+                secondary("Open log folder").on_press(Message::OpenLogFolder),
+            ]
+            .spacing(12)
+            .align_y(Center),
+        )
+        .padding([10, 14])
+        .width(Fill)
+        .style(style::notice(style::DANGER))
+        .into(),
+    )
 }
 
 fn notice<'a>(t: String, tone: iced::Color) -> Container<'a, Message> {

@@ -303,6 +303,39 @@ fn write_meta_nexus(m: &Mod, info: &Value, dest: &Path, game_name: &str, mod_id:
     )
 }
 
+/// A transport error, without the signed download URL reqwest puts in its message.
+fn http_failure(e: reqwest::Error, url: &str) -> anyhow::Error {
+    let shown = crate::logging::redact_url(url);
+    let e = e.without_url();
+    tracing::warn!(url = %shown, error = %e, "download request failed");
+    anyhow::anyhow!("{e} ({shown})")
+}
+
+/// A connection dropped mid-download, again without the signed URL.
+fn read_failure(e: io::Error, url: &str) -> anyhow::Error {
+    let shown = crate::logging::redact_url(url);
+    let kind = e.kind();
+    let text = match e.into_inner() {
+        Some(inner) => match inner.downcast::<reqwest::Error>() {
+            Ok(re) => re.without_url().to_string(),
+            Err(other) => other.to_string(),
+        },
+        None => format!("{kind}"),
+    };
+    tracing::warn!(url = %shown, error = %text, "download interrupted");
+    anyhow::anyhow!("download interrupted: {text} ({shown})")
+}
+
+/// `": <first line of the response>"`, or nothing for an empty body.
+fn excerpt(body: &str) -> String {
+    let first = body.trim().lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", crate::nexus::truncate(first, 200))
+    }
+}
+
 /// Stream `url` into `dest`'s `.part` file, resuming a previous partial download with a
 /// range request when possible, and return the MD5 of the complete file.
 fn stream_to_part(http: &reqwest::blocking::Client, url: &str, dest: &Path, tracker: Option<&ByteTracker>, label: &str) -> Result<String> {
@@ -328,7 +361,14 @@ fn stream_to_part(http: &reqwest::blocking::Client, url: &str, dest: &Path, trac
     if resume_from > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
     }
-    let mut resp = req.send()?.error_for_status()?;
+    let mut resp = req.send().map_err(|e| http_failure(e, url))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        let shown = crate::logging::redact_url(url);
+        tracing::warn!(%status, url = %shown, body = %crate::nexus::truncate(body.trim(), 2000), "download refused");
+        bail!("HTTP {status} from {shown}{}", excerpt(&body));
+    }
     let mut file = if resume_from > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         if let Some(t) = tracker {
             t.add_bytes(resume_from, label);
@@ -343,7 +383,7 @@ fn stream_to_part(http: &reqwest::blocking::Client, url: &str, dest: &Path, trac
     let mut out = io::BufWriter::with_capacity(IO_CHUNK, &mut file);
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = resp.read(&mut buf)?;
+        let n = resp.read(&mut buf).map_err(|e| read_failure(e, url))?;
         if n == 0 {
             break;
         }
@@ -725,6 +765,38 @@ pub struct DownloadOptions<'a> {
     pub manual_dir: Option<&'a Path>,
 }
 
+/// One line per archive in the log file, with everything needed to look into a failure.
+fn log_entry(e: &DownloadEntry) {
+    let url = e.url.as_deref().map(crate::logging::redact_url);
+    match e.status {
+        DownloadStatus::Ok | DownloadStatus::Skipped => tracing::debug!(
+            name = %e.name,
+            tag = ?e.tag,
+            mod_id = ?e.mod_id,
+            file_id = ?e.file_id,
+            source = %e.source_type,
+            status = ?e.status,
+            file = ?e.file_name,
+            size = ?e.size,
+            md5 = ?e.md5,
+            "archive present"
+        ),
+        _ => tracing::error!(
+            name = %e.name,
+            tag = ?e.tag,
+            mod_id = ?e.mod_id,
+            file_id = ?e.file_id,
+            source = %e.source_type,
+            status = ?e.status,
+            file = ?e.file_name,
+            url = ?url,
+            user_skipped = e.user_skipped,
+            error = e.error.as_deref().unwrap_or(""),
+            "archive not downloaded"
+        ),
+    }
+}
+
 /// Download every mod of the manifest. Returns the run state and whether every
 /// download is present (no errors, no md5 mismatches, no missing manual downloads).
 pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Reporter) -> Result<(RunState, bool)> {
@@ -795,6 +867,11 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
         let mut line = format!("{:<8} {}  {size_str}", entry.status.label(), entry.file_name.as_deref().unwrap_or(&entry.name));
         if let (Some(err), false) = (&entry.error, entry.status == DownloadStatus::Skipped) {
             line.push_str(&format!("  ({err})"));
+        }
+        log_entry(&entry);
+        if !entry.status.is_present() {
+            // Progress lines are coalesced in the GUI; a failure must not be.
+            rep.warn(&format!("{}: {}", entry.name, entry.error.as_deref().unwrap_or(entry.status.label())));
         }
         let done = tracker.file_done(&line, counted_bytes);
         let mut st = shared.lock();

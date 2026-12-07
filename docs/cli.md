@@ -16,6 +16,21 @@ registered in.
 
 All paths accept forward or back slashes; quote any path with spaces.
 
+## Log file
+
+Every run appends to `c2mo2.log` beside the `c2mo2` executable (the GUI writes
+`c2mo2-gui.log`). It records each stage, each Nexus request, every archive that failed to
+download or install with the reason, 7-Zip's own error output, and a backtrace if the
+program crashes. A run that ends with an error prints the log's path as its last line.
+The file is started fresh on each run and the previous four are kept as `c2mo2.1.log` to
+`c2mo2.4.log`. Your API key is never written to it, and signed download links lose their
+query string.
+
+| Variable | Effect |
+| --- | --- |
+| `C2MO2_LOG` | What to record, in [`tracing` filter syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html). The default is `info` with `debug` for this program; `C2MO2_LOG=trace` also records every progress update. |
+| `C2MO2_LOG_DIR` | Write the log here instead. Without it, a folder beside the executable that cannot be written to falls back to `logs` in the data folder, then to the system temp folder. |
+
 ## Nexus Mods sign-in
 
 The CLI uses the personal API key saved by the GUI. To use the CLI on its own, set

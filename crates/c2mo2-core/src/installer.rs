@@ -422,8 +422,14 @@ pub fn install_one(ctx: &InstallCtx, job: &ModJob) -> InstallEntry {
     let res = install_into(ctx, job, &mut r, &tmp, &dest_root);
     rmtree(&tmp);
     if let Err(err) = res {
+        tracing::error!(mod_name = %r.name, folder = %r.folder, archive = ?job.entry.fields.path, "install failed: {err:#}");
         r.strategy = "failed".into();
         r.warnings.push(format!("install failed: {err:#}"));
+    } else {
+        tracing::debug!(mod_name = %r.name, folder = %r.folder, strategy = %r.strategy, files = r.file_count, "installed");
+        for w in &r.warnings {
+            tracing::warn!(mod_name = %r.name, "{w}");
+        }
     }
     r
 }

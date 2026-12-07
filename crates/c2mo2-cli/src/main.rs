@@ -520,12 +520,14 @@ fn client() -> NexusClient {
 }
 
 fn fail(msg: impl std::fmt::Display, code: i32) -> i32 {
+    tracing::error!(code, "{msg}");
     eprintln!("error: {msg}");
     code
 }
 
 fn nexus_code(e: &NexusError) -> i32 {
     if e.is_auth() {
+        tracing::error!("{e}");
         eprintln!("error: {e}");
         eprintln!("{NOT_SIGNED_IN}");
         2
@@ -995,7 +997,16 @@ fn run_tools(cmd: ToolsCommand, rep: &ConsoleReporter) -> i32 {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     api::init_data_dir();
+    let log = c2mo2_core::logging::init("c2mo2");
     let rep = ConsoleReporter::new();
     let code = run(cli, &rep);
+    if code == 0 {
+        tracing::info!("finished");
+    } else {
+        tracing::error!(code, "finished with errors");
+        if let Some(log) = log {
+            eprintln!("details: {}", log.display());
+        }
+    }
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

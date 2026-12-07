@@ -15,6 +15,7 @@ pub(crate) const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
 fn main() -> iced::Result {
     c2mo2_core::api::init_data_dir();
+    c2mo2_core::logging::init("c2mo2-gui");
     let icon = window::icon::from_file_data(ICON, None).ok();
     iced::application(app::App::new, app::App::update, app::App::view)
         .title(app::App::title)

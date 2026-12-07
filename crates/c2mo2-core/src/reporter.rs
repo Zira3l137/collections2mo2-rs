@@ -56,6 +56,40 @@ pub trait Reporter: Send + Sync {
 
 pub type SharedReporter = Arc<dyn Reporter>;
 
+/// Copies of what a reporter shows, for the log file ([`crate::logging`]). The CLI and
+/// GUI reporters call these so the log has every line the user saw, with a timestamp,
+/// even the progress lines the GUI coalesces away.
+pub mod trace {
+    use super::Bytes;
+
+    const TARGET: &str = "c2mo2_core::report";
+
+    pub fn stage(name: &str, total: Option<usize>) {
+        tracing::info!(target: TARGET, stage = name, total = ?total, "== {name}");
+    }
+
+    /// Per-item lines at `debug`; byte-count updates at `trace` (there are thousands).
+    pub fn progress(done: usize, total: Option<usize>, label: &str, bytes: Option<Bytes>) {
+        if let Some(b) = bytes {
+            tracing::trace!(target: TARGET, done, total = ?total, bytes = b.done, bytes_total = ?b.total, "{label}");
+        } else {
+            tracing::debug!(target: TARGET, done, total = ?total, "{label}");
+        }
+    }
+
+    pub fn log(msg: &str) {
+        tracing::info!(target: TARGET, "{msg}");
+    }
+
+    pub fn warn(msg: &str) {
+        tracing::warn!(target: TARGET, "{msg}");
+    }
+
+    pub fn done(name: &str, summary: &str) {
+        tracing::info!(target: TARGET, stage = name, "-- {name}: {summary}");
+    }
+}
+
 /// A reporter that discards everything.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NullReporter;
@@ -194,11 +228,13 @@ impl Reporter for ConsoleReporter {
     }
 
     fn stage(&self, name: &str, total: Option<usize>) {
+        trace::stage(name, total);
         let suffix = total.map(|t| format!(" ({t})")).unwrap_or_default();
         self.write(&format!("\n== {name}{suffix}"));
     }
 
     fn progress(&self, done: usize, total: Option<usize>, label: &str, bytes: Option<Bytes>) {
+        trace::progress(done, total, label, bytes);
         let counter = match total {
             Some(t) => format!("[{done}/{t}]"),
             None => format!("[{done}]"),
@@ -227,16 +263,19 @@ impl Reporter for ConsoleReporter {
     }
 
     fn log(&self, msg: &str) {
+        trace::log(msg);
         self.write(msg);
     }
 
     fn warn(&self, msg: &str) {
+        trace::warn(msg);
         let mut pending = self.pending.lock();
         self.finish_line(&mut pending);
         eprintln!("warning: {msg}");
     }
 
     fn done(&self, name: &str, summary: &str) {
+        trace::done(name, summary);
         if summary.is_empty() {
             self.write(&format!("-- {name}"));
         } else {

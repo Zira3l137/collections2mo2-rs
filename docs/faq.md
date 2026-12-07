@@ -360,6 +360,19 @@ ledger, the `c2wj/` folder, `c2wj-build.json`, and the generated display-setting
 are renamed to their `c2mo2` names automatically. The app also looks for
 already-downloaded tools under the old per-user folder.
 
+## Something failed. Where is the log file?
+
+Beside the program: `c2mo2-gui.log` next to `c2mo2-gui.exe`, `c2mo2.log` next to
+`c2mo2.exe`. When a run fails or is cancelled, the GUI shows the path and an **Open log
+folder** button, and the CLI prints the path as its last line. If the program's folder
+is read-only, the log goes to `logs` in the data folder (`%LOCALAPPDATA%\collections2mo2` on
+Windows) or, failing that, the system temp folder.
+
+Each failed download or install is logged with the mod's name, its Nexus mod and file
+ids, the HTTP status or 7-Zip error, and the time. The previous four runs are kept as
+`.1.log` to `.4.log`. The log never contains your API key, so you can attach it to a bug
+report. See [the CLI reference](cli.md#log-file) to record more or move the file.
+
 ## Where do I get my Nexus Mods personal API key?
 
 Click **Open Nexus Mods API Access** on the GUI’s sign-in page. Generate or copy

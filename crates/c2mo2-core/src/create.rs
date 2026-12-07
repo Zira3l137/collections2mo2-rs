@@ -234,6 +234,7 @@ impl<'a> Run<'a> {
     }
 
     pub fn skip(&mut self, name: &str, stage: &str, reason: &str) {
+        tracing::warn!(mod_name = name, stage, "skipped: {reason}");
         self.skipped.push(SkippedMod {
             name: name.into(),
             stage: stage.into(),
@@ -243,6 +244,11 @@ impl<'a> Run<'a> {
 
     pub fn record(&mut self, name: &str, status: StageStatus, detail: impl Into<String>) {
         let detail = detail.into();
+        match status {
+            StageStatus::Failed => tracing::error!(stage = name, "stage failed: {detail}"),
+            StageStatus::Skipped => tracing::info!(stage = name, "stage up to date: {detail}"),
+            _ => tracing::info!(stage = name, status = ?status, "stage finished: {detail}"),
+        }
         match status {
             StageStatus::Skipped => self.reporter.done(
                 name,

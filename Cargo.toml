@@ -19,6 +19,8 @@ rayon = "1.10"
 parking_lot = "0.12"
 regex = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 
 [profile.release]
 lto = "fat"

@@ -306,6 +306,16 @@ pub fn obtain(m: &Mod, mut req: ManualDownload, downloads: &Path, game_name: &st
     let mut entry = DownloadEntry::for_mod(m);
     entry.url = req.url.clone();
     let mut offered = finder.find(&req);
+    tracing::info!(
+        mod_name = %req.label(),
+        url = ?req.url.as_deref().map(crate::logging::redact_url),
+        file = ?req.file_name,
+        md5 = ?req.md5,
+        size = ?req.size,
+        searched = ?finder.dirs(),
+        found = ?offered,
+        "manual download needed"
+    );
     loop {
         if rep.cancelled() {
             return Err(Cancelled);
@@ -322,12 +332,14 @@ pub fn obtain(m: &Mod, mut req: ManualDownload, downloads: &Path, game_name: &st
                     continue;
                 }
                 ManualAnswer::Skip => {
+                    tracing::warn!(mod_name = %req.label(), "manual download skipped by the user");
                     entry.status = DownloadStatus::Manual;
                     entry.user_skipped = true;
                     entry.error = Some(format!("manual download skipped; get it from {}", req.source_hint()));
                     return Ok(entry);
                 }
                 ManualAnswer::NotAsked => {
+                    tracing::warn!(mod_name = %req.label(), "manual download not found and nobody could be asked");
                     entry.status = DownloadStatus::Manual;
                     entry.error = Some(format!(
                         "manual download not provided; get it from {} and put it in {} (or pass --manual-dir), then run again",
@@ -336,12 +348,16 @@ pub fn obtain(m: &Mod, mut req: ManualDownload, downloads: &Path, game_name: &st
                     ));
                     return Ok(entry);
                 }
-                ManualAnswer::Cancel => return Err(Cancelled),
+                ManualAnswer::Cancel => {
+                    tracing::warn!(mod_name = %req.label(), "run cancelled at the manual download prompt");
+                    return Err(Cancelled);
+                }
             },
         };
         let md5 = match finder.verify(&req, &path) {
             Ok(h) => h,
             Err(why) => {
+                tracing::warn!(mod_name = %req.label(), path = %path.display(), "manual download rejected: {why}");
                 req.problem = Some(why);
                 continue;
             }
@@ -351,6 +367,7 @@ pub fn obtain(m: &Mod, mut req: ManualDownload, downloads: &Path, game_name: &st
         let already = same_file(&dest, &path);
         if !already {
             if let Err(e) = link_or_copy(&path, &dest) {
+                tracing::error!(mod_name = %req.label(), from = %path.display(), to = %dest.display(), "could not copy manual download: {e}");
                 req.problem = Some(format!("could not copy {} into {}: {e}", path.display(), downloads.display()));
                 continue;
             }

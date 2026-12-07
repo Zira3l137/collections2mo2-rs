@@ -17,6 +17,7 @@ pub mod installer;
 pub mod layers;
 pub mod layout;
 pub mod ledger;
+pub mod logging;
 pub mod manifest;
 pub mod manual_downloads;
 pub mod mo2ini;

@@ -12,6 +12,7 @@ name = "c2mo2-gui"
 path = "src/main.rs"
 
 [dependencies]
+tracing.workspace = true
 c2mo2-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

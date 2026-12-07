@@ -49,6 +49,20 @@ crates/c2mo2-gui/     the `c2mo2-gui` binary (Iced 0.14)
   stream `Event`s through `bridge::GuiReporter`, which coalesces progress updates and is
   drained by a 10 Hz `time::every` tick while a job runs.
 
+## Logging
+
+- `logging::init` (called first by both binaries) installs a `tracing` subscriber that
+  writes to `<exe stem>.log` beside the executable, rotating the last four. The writer is
+  a blocking `Mutex<File>`, not a background appender: release builds abort on panic, and
+  the panic hook's own event (with a forced backtrace) must reach the disk first.
+- Every `Reporter` implementation mirrors stage/log/warn/done to the log through
+  `reporter::trace`, so the file holds what the console or GUI showed, plus the detail
+  they do not: per-archive failures with ids and reasons (`downloader::log_entry`),
+  refused Nexus requests with status and body (`nexus::refused`), 7-Zip stderr, and
+  install errors with their whole `anyhow` chain.
+- Secrets stay out: the API key travels in a header and is never formatted; signed CDN
+  URLs go through `logging::redact_url`, and `reqwest` errors are logged `without_url`.
+
 ## Commands
 
 ```

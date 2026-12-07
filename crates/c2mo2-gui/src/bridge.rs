@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 
 use c2mo2_core::manual_downloads::{ManualAnswer, ManualDownload};
 use c2mo2_core::optional_mods::OptionalMod;
-use c2mo2_core::reporter::{Bytes, Reporter};
+use c2mo2_core::reporter::{trace, Bytes, Reporter};
 
 /// One thing the engine said.
 #[derive(Debug, Clone)]
@@ -125,10 +125,12 @@ impl GuiReporter {
 
 impl Reporter for GuiReporter {
     fn stage(&self, name: &str, total: Option<usize>) {
+        trace::stage(name, total);
         self.push(Event::Stage { name: name.into(), total }, true);
     }
 
     fn progress(&self, done: usize, total: Option<usize>, label: &str, bytes: Option<Bytes>) {
+        trace::progress(done, total, label, bytes);
         *self.pending.lock() = Some(Event::Progress {
             done,
             total,
@@ -138,14 +140,17 @@ impl Reporter for GuiReporter {
     }
 
     fn log(&self, msg: &str) {
+        trace::log(msg);
         self.push(Event::Log(msg.into()), true);
     }
 
     fn warn(&self, msg: &str) {
+        trace::warn(msg);
         self.push(Event::Warn(msg.into()), true);
     }
 
     fn done(&self, name: &str, summary: &str) {
+        trace::done(name, summary);
         self.push(
             Event::Done {
                 name: name.into(),

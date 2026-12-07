@@ -64,7 +64,27 @@ pub struct ArchiveEntry {
 }
 
 fn run_7z(exe: &Path, args: &[&str]) -> io::Result<Output> {
-    command(exe).args(args).output()
+    tracing::debug!(exe = %exe.display(), ?args, "running 7-Zip");
+    let out = command(exe).args(args).output();
+    match &out {
+        Ok(o) if !o.status.success() => tracing::warn!(
+            exe = %exe.display(),
+            ?args,
+            status = %o.status,
+            stderr = %text(&o.stderr).trim(),
+            stdout_tail = %tail(&text(&o.stdout)),
+            "7-Zip failed"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::error!(exe = %exe.display(), ?args, "could not start 7-Zip: {e}"),
+    }
+    out
+}
+
+/// The last few lines of 7-Zip's output, where it names what went wrong.
+fn tail(out: &str) -> String {
+    let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(8)..].join(" | ")
 }
 
 fn text(out: &[u8]) -> String {

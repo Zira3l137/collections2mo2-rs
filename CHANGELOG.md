@@ -20,6 +20,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   such files. A skipped one is listed at the end and on the Manage page, whose new
   **Try again** button runs the layer again to add it.
 - Re-running the base collection with `add` keeps it the base layer.
+- Write a log file beside the executable (`c2mo2.log`, `c2mo2-gui.log`) with each stage,
+  every failed download or install and its reason, Nexus HTTP errors with the server's
+  message, 7-Zip's error output and crash backtraces. Each failure is also shown in the
+  progress log instead of only being counted. A failed run points at the file, and the
+  GUI has an **Open log folder** button. `C2MO2_LOG` and `C2MO2_LOG_DIR` change what is
+  recorded and where.
 
 ## 0.1.0
 
