@@ -22,31 +22,17 @@ its folder pickers and confirmation boxes go through `xdg-desktop-portal` and `z
 (without them those dialogs cannot open), and the engine looks for a
 `7zz`/`7z`/`7za` on `PATH`. Windows needs nothing extra.
 
-For personal use and testing before registration, use **Open Nexus Mods API
-Access** in the GUI, copy your Personal API Key, paste it, and click **Connect**.
-The CLI uses the same saved key. For CLI-only testing, set `NEXUS_API_KEY` in
-your environment or in a private `.env` in the working directory. Run
-`cargo run -p c2mo2-cli -- login` to validate the active credential. An explicit
-environment or `.env` key takes precedence.
+### Nexus Mods sign-in
 
-### Nexus application registration
+In the GUI, open Nexus Mods API Access, copy your **Personal API Key**, paste it,
+and click **Connect**. The GUI verifies and saves the key in the OS credential
+store. The CLI uses the same saved key. For a CLI-only setup, set `NEXUS_API_KEY`
+in your environment or a private `.env` in the working directory. An explicit key
+takes precedence over the saved key.
 
-Public browser sign-in uses OAuth 2.0 with PKCE. Ask Nexus Mods at
-`support@nexusmods.com` to register **collections2mo2-rs** as a public desktop
-client. Include a test build, the repository URL, the app name, description,
-and logo. Request the redirect URI `http://127.0.0.1:43119/callback`. See the
-[Nexus Mods API Acceptable Use Policy](https://help.nexusmods.com/article/114-api-acceptable-use-policy).
-
-Set `C2MO2_NEXUS_CLIENT_ID` to the issued public client ID at run time in your
-environment or `.env`, or set it at build time to embed it. The release workflow
-reads the GitHub repository variable of the same name for its builds. Set
-`C2MO2_OAUTH_PORT` at run time only if the registered callback uses a different
-port. The GUI offers personal-key sign-in when there is no client ID.
-
-Browser sign-in is shared by the CLI and GUI through the OS credential store.
-`c2mo2 whoami` checks the account. `c2mo2 logout` clears the saved sign-in for
-the active mode. To stop using a key configured outside the GUI, remove
-`NEXUS_API_KEY` and restart the app.
+Run `cargo run -p c2mo2-cli -- login` to validate the active key or `c2mo2 whoami`
+to check the account. `c2mo2 logout` removes the saved key. Remove an explicit
+`NEXUS_API_KEY` setting and restart the app to stop using that key.
 
 ## Tests
 

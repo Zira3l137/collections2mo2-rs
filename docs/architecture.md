@@ -38,9 +38,8 @@ crates/c2mo2-gui/     the `c2mo2-gui` binary (Iced 0.14)
   MD5 verification, archive inspection, extraction/installation, FOMOD evaluation. Folder
   sizing, Stock Game copying, plugin scans, latest-revision lookups for `status` and the
   Manage page, and the Wabbajack pre-compile checklist are parallel too.
-- Shared state is behind `parking_lot` locks; the 7-Zip bootstrap and OAuth token refresh
-  are serialised process-wide so parallel workers neither double-download nor race a
-  refresh.
+- Shared state is behind `parking_lot` locks. The 7-Zip bootstrap is serialised
+  process-wide so parallel workers reuse one installation.
 - Cancellation is cooperative: `Reporter::cancelled()` defaults to `false`, and the
   download, inspect and install loops check it per item (`try_for_each`) and stop with
   "... cancelled". Release builds use `panic = "abort"`, so unwinding is never used as a
@@ -65,7 +64,7 @@ gitignored. Never print `.env` contents or the API key.
 ## Non-obvious facts (verified against the live API, Sept 2026)
 
 - Collection metadata is readable anonymously via GraphQL, but the manifest archive needs a
-  sign-in (a Bearer token): GraphQL
+  Nexus Mods API key. GraphQL
   `collectionRevision.downloadLink` returns a path like
   `/v2/collections/<id>/revisions/<id>/download_link`; GET on it returns
   `{"download_links": [{"name","short_name","URI"}]}`. The archive is 7z with `collection.json`.
@@ -210,14 +209,10 @@ gitignored. Never print `.env` contents or the API key.
   its `modRules` would be dropped; `update::match_old_mods` already tries `tag` first, but
   a bundle mod whose tag Vortex re-issued reads as removed + added, i.e. a reinstall.
 
-- Browser sign-in (`oauth.rs`) uses OAuth 2.0 PKCE and a temporary loopback callback.
-  The credential store keeps OAuth tokens per client ID under service
-  `collections2mo2-rs`. Token refresh uses a process-wide shared lock. Builds without
-  an OAuth client ID can verify and save a pasted personal API key in a separate
-  credential-store entry. An explicit `NEXUS_API_KEY` can override either mode.
-  Both credential
-  types are sent only to the HTTPS Nexus API origin, while archive downloads use a
-  separate credential-free HTTP client.
+- `auth.rs` reads the user's Nexus Mods personal API key from the OS credential
+  store or an explicit `NEXUS_API_KEY` override. The GUI verifies pasted keys
+  before saving them. The client sends the key only to the HTTPS Nexus API origin.
+  Archive downloads use a separate client without the key.
 - `create` and `add` record chosen optional mods by manifest position in the
   layer’s `optional-mods.json` before archive downloads. `update` carries matching
   choices forward as defaults and diffs only the selected mods in each revision.

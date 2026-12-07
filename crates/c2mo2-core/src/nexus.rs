@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use once_cell::sync::Lazy;
 use regex::Regex;
+use reqwest::header::HeaderValue;
 use serde_json::{json, Value};
 
-use crate::oauth::NexusAuth;
 use crate::VERSION;
 
 pub const API_BASE: &str = "https://api.nexusmods.com";
@@ -25,8 +25,8 @@ pub fn user_agent() -> String {
     format!("{APPLICATION_NAME}/{VERSION} (+{})", env!("CARGO_PKG_REPOSITORY"))
 }
 
-pub const SIGN_IN_HINT: &str = "Sign in first (`c2mo2 login`, or the GUI's Sign in page).";
-pub const NOT_SIGNED_IN: &str = "Not signed in to Nexus Mods. Run `c2mo2 login`.";
+pub const SIGN_IN_HINT: &str = "Enter your Nexus Mods personal API key in the GUI or set NEXUS_API_KEY.";
+pub const NOT_SIGNED_IN: &str = SIGN_IN_HINT;
 
 static COLLECTION_URL_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^https?://(?:www\.)?nexusmods\.com/games/(?P<game>[a-z0-9_-]+)/collections/(?P<slug>[a-z0-9]+)").unwrap());
@@ -99,7 +99,7 @@ fn as_i64(v: &Value) -> i64 {
 #[derive(Clone)]
 pub struct NexusClient {
     http: reqwest::blocking::Client,
-    auth: Option<NexusAuth>,
+    api_key: Option<HeaderValue>,
 }
 
 /// Build the shared HTTP client with the identifying headers Nexus's policy asks for.
@@ -121,19 +121,19 @@ fn http_client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder {
 }
 
 impl NexusClient {
-    pub fn new(auth: Option<NexusAuth>) -> Self {
+    pub fn new(api_key: Option<HeaderValue>) -> Self {
         Self {
             // API credentials must never follow a redirect to a CDN or another origin.
             http: http_client_builder(Duration::from_secs(60))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("Nexus API client"),
-            auth,
+            api_key,
         }
     }
 
     pub fn authenticated(&self) -> bool {
-        self.auth.is_some()
+        self.api_key.is_some()
     }
 
     /// Plain HTTP client (no credentials), for CDN and third-party downloads. Downloads get
@@ -156,23 +156,21 @@ impl NexusClient {
         CDN.clone()
     }
 
-    fn api_request(&self, method: reqwest::Method, url: &str) -> NexusResult<reqwest::blocking::RequestBuilder> {
+    fn api_request(&self, method: reqwest::Method, url: &str) -> reqwest::blocking::RequestBuilder {
         let mut req = self.http.request(method, url).header("Accept", "application/json");
         if is_api_request(url) {
-            req = match &self.auth {
-                Some(NexusAuth::Bearer(auth)) => req.bearer_auth(auth.access_token()?),
-                Some(NexusAuth::PersonalApiKey(key)) => req.header("apikey", key.clone()),
-                None => req,
-            };
+            if let Some(key) = &self.api_key {
+                req = req.header("apikey", key.clone());
+            }
         }
-        Ok(req)
+        req
     }
 
     // -- GraphQL ---------------------------------------------------------------
 
     pub fn graphql(&self, query: &str, variables: Value) -> NexusResult<Value> {
         let resp = self
-            .api_request(reqwest::Method::POST, GRAPHQL_URL)?
+            .api_request(reqwest::Method::POST, GRAPHQL_URL)
             .json(&json!({"query": query, "variables": variables}))
             .send()?;
         if resp.status().as_u16() == 401 {
@@ -292,7 +290,7 @@ impl NexusClient {
             )));
         }
         let url = format!("{API_BASE}{}", info.download_link_path);
-        let resp = self.api_request(reqwest::Method::GET, &url)?.send()?;
+        let resp = self.api_request(reqwest::Method::GET, &url).send()?;
         if resp.status().as_u16() == 401 {
             return Err(NexusError::AuthRequired("Nexus rejected the sign-in (401)".into()));
         }
@@ -340,7 +338,7 @@ impl NexusClient {
         let url = format!("{API_BASE}{path}");
         let mut attempt = 0u32;
         loop {
-            let resp = match self.api_request(reqwest::Method::GET, &url)?.send() {
+            let resp = match self.api_request(reqwest::Method::GET, &url).send() {
                 Ok(r) => r,
                 Err(e) if e.is_connect() || e.is_timeout() || e.is_request() => {
                     attempt += 1;
@@ -443,8 +441,8 @@ mod tests {
     fn personal_key_only_goes_to_the_nexus_api_origin() {
         let mut key = reqwest::header::HeaderValue::from_static("test-value");
         key.set_sensitive(true);
-        let client = NexusClient::new(Some(NexusAuth::PersonalApiKey(key)));
-        let request = |url| client.api_request(reqwest::Method::GET, url).unwrap().build().unwrap();
+        let client = NexusClient::new(Some(key));
+        let request = |url| client.api_request(reqwest::Method::GET, url).build().unwrap();
         assert!(request("https://api.nexusmods.com/v1/users/validate.json").headers()["apikey"].is_sensitive());
         for url in [
             "https://cf-files.nexusmods.com/x",

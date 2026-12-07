@@ -246,8 +246,8 @@ there before building.
 
 ## I'm not a Nexus Premium member - what happens?
 
-The collection manifest itself only needs to be signed in (any account, via `c2mo2 login`
-or the GUI's sign-in button). **Automatic mod downloads require Nexus Premium** - the
+A personal API key from any Nexus Mods account can fetch the collection manifest.
+**Automatic mod downloads require Nexus Premium** - the
 Nexus API only issues direct download links to Premium accounts, so `create`/`download`
 will fail at the download step without it. Manual-download support (falling back to a
 browser download when a link isn't available) is not implemented yet. `c2mo2 whoami`
@@ -269,13 +269,8 @@ want something different.
 
 ## Where is my Nexus sign-in stored, and how do I sign out?
 
-Browser sign-in stores OAuth tokens in your system credential store under
-`collections2mo2-rs`. Use `c2mo2 logout` or **Sign out** in the GUI to remove
-them. You can also revoke access from your
-[Nexus Mods Authorized Applications page](https://users.nexusmods.com/oauth/authorized_applications).
-
-A personal key pasted into the GUI is also saved in the system credential store.
-**Sign out** or `c2mo2 logout` clears it. If the credential store is unavailable,
+The GUI saves your key in the system credential store under `collections2mo2-rs`.
+**Sign out** or `c2mo2 logout` removes it. If the credential store is unavailable,
 the GUI keeps the verified key for the current session. If you set `NEXUS_API_KEY`
 in your environment or `.env`, remove that setting and restart to stop using it.
 
@@ -337,20 +332,11 @@ removing it is CLI-only (`c2mo2 remove <slug> --force`).
 
 Yes. The first time any `c2mo2` command or the GUI opens it, the `c2wj-instance.json`
 ledger, the `c2wj/` folder, `c2wj-build.json`, and the generated display-settings mod
-are renamed to their `c2mo2` names automatically, and a stored sign-in (or, from an
-older release, a personal API key) or already-downloaded tools under the old per-user
-folder are still found.
+are renamed to their `c2mo2` names automatically. The app also looks for
+already-downloaded tools under the old per-user folder.
 
-## Why does the app open my browser to sign in?
+## Where do I get my Nexus Mods personal API key?
 
-The app opens Nexus Mods so you can sign in and authorize the registered app
-in your browser. Nexus redirects the browser to a temporary listener at
-`http://127.0.0.1:43119/callback`. The app exchanges the authorization code for
-tokens and validates the account. If the build has no registered client ID, see
-[registration and test sign-in](development.md#nexus-application-registration).
-
-## The sign-in page says the port is in use
-
-`c2mo2` listens on `http://127.0.0.1:43119` for the few seconds a sign-in takes. If
-something else already holds that port - another program, or a second copy of `c2mo2`
-mid sign-in - the listener can't start. Close whatever else is using it and try again.
+Click **Open Nexus Mods API Access** on the GUI’s sign-in page. Generate or copy
+the **Personal API Key** shown there, then paste it into the wizard and click
+**Connect**. See the [README sign-in steps](../README.md#personal-api-key-in-the-gui).

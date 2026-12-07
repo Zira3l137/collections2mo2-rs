@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,12 +19,12 @@ use iced::{time, window, Center, Element, Fill, Length, Subscription, Task, Them
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
 use c2mo2_core::api::{self, ApiError, CollectionSummary, InstanceSummary, SignInResult, ToolChoice};
+use c2mo2_core::auth;
 use c2mo2_core::build::{DEFAULT_MO2_VERSION, DEFAULT_ROOTBUILDER_VERSION};
 use c2mo2_core::create::{run_create, CreateOptions, LayerOptions};
 use c2mo2_core::game_version::VersionStatus;
 use c2mo2_core::layers::{run_add, run_remove, AddOptions, RemoveOptions};
 use c2mo2_core::ledger::{Ledger, SkippedMod};
-use c2mo2_core::oauth;
 use c2mo2_core::profile;
 use c2mo2_core::update::{run_update, UpdateOptions};
 use c2mo2_core::wabbajack::{run_wabbajack, WabbajackOptions};
@@ -203,14 +202,11 @@ pub enum Message {
     Nothing,
     // sign-in
     SigninChecked(Result<SignInResult, ApiError>),
-    SignInStart,
-    SignInCancel,
-    SignInDone(Result<SignInResult, ApiError>),
+    CheckConfiguredKey,
     PersonalKeyChanged(PersonalKeyInput),
     ConnectPersonalKey,
     PersonalSignInDone(Result<(SignInResult, bool), ApiError>),
     SignOut,
-    OpenAuthorizedApps,
     OpenApiAccess,
     // collection
     UrlChanged(String),
@@ -407,7 +403,6 @@ pub struct App {
     checking_signin: bool,
     signin_status: String,
     personal_key: String,
-    signin_cancel: Option<Arc<AtomicBool>>,
     home_recents: Vec<RecentInstance>,
     tool_groups: Vec<(String, Vec<ToolChoice>)>,
     detected: Option<(u32, u32)>,
@@ -459,7 +454,6 @@ impl App {
             checking_signin: false,
             signin_status: String::new(),
             personal_key: String::new(),
-            signin_cancel: None,
             home_recents: vec![],
             detected: profile::detect_resolution(),
             w: Wizard::new(&tool_groups),
@@ -671,7 +665,7 @@ impl App {
                 self.reset_wizard()
             }
             Message::CloseRequested(id) => {
-                if !self.busy() && self.signin_cancel.is_none() {
+                if !self.busy() {
                     return window::close(id);
                 }
                 confirm(
@@ -687,9 +681,6 @@ impl App {
                 }
                 if let Some(job) = &self.job {
                     job.cancel();
-                }
-                if let Some(c) = &self.signin_cancel {
-                    c.store(true, Ordering::Relaxed);
                 }
                 window::close(id)
             }
@@ -713,40 +704,13 @@ impl App {
                     }
                 }
             }
-            Message::SignInStart => {
-                if self.signin_cancel.is_some() {
+            Message::CheckConfiguredKey => {
+                if self.checking_signin {
                     return Task::none();
                 }
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.signin_cancel = Some(cancel.clone());
-                self.signin_status = if oauth::personal_api_key_configured() {
-                    "Checking your personal Nexus Mods API key..."
-                } else {
-                    "Waiting for you to approve collections2mo2-rs in your browser..."
-                }
-                .into();
-                Task::perform(blocking(move || api::sign_in(None, Some(&cancel))), Message::SignInDone)
-            }
-            Message::SignInCancel => {
-                if let Some(c) = &self.signin_cancel {
-                    c.store(true, Ordering::Relaxed);
-                }
-                Task::none()
-            }
-            Message::SignInDone(result) => {
-                self.signin_cancel = None;
-                match result {
-                    Ok(r) => {
-                        self.signin_status = signed_in_text(&r);
-                        self.signin = Some(r);
-                    }
-                    Err(ApiError::Cancelled(_)) => self.signin_status = "Sign-in cancelled.".into(),
-                    Err(e) => {
-                        self.signin = None;
-                        self.signin_status = e.to_string();
-                    }
-                }
-                Task::none()
+                self.checking_signin = true;
+                self.signin_status = "Checking your personal Nexus Mods API key...".into();
+                Task::perform(blocking(api::check_signin), Message::SigninChecked)
             }
             Message::PersonalKeyChanged(PersonalKeyInput(key)) => {
                 self.personal_key = key;
@@ -781,7 +745,7 @@ impl App {
                 self.personal_key.clear();
                 self.signin_status = match api::sign_out() {
                     Err(error) => error.to_string(),
-                    Ok(()) if oauth::personal_api_key_configured() => "Remove NEXUS_API_KEY from the environment or .env and restart to stop using it.".into(),
+                    Ok(()) if auth::api_key_override_configured() => "Remove NEXUS_API_KEY from the environment or .env and restart to stop using it.".into(),
                     Ok(()) => "Signed out.".into(),
                 };
                 Task::none()
@@ -790,10 +754,6 @@ impl App {
                 if open::that_detached("https://www.nexusmods.com/users/myaccount?tab=api%20access").is_err() {
                     self.signin_status = "Could not open the browser. Go to Nexus Mods → Site Preferences → API Access.".into();
                 }
-                Task::none()
-            }
-            Message::OpenAuthorizedApps => {
-                let _ = open::that_detached(api::nexus_authorized_apps_url());
                 Task::none()
             }
 
@@ -1540,9 +1500,8 @@ impl App {
     }
 
     fn view_signin(&self) -> Element<'_, Message> {
-        let from_env = oauth::personal_api_key_configured();
-        let browser = oauth::client_id().is_some() && !from_env;
-        let waiting = self.checking_signin || self.signin_cancel.is_some();
+        let from_env = auth::api_key_override_configured();
+        let waiting = self.checking_signin;
         let status = match (&self.signin, self.signin_status.is_empty()) {
             (Some(account), true) => signed_in_text(account),
             _ => self.signin_status.clone(),
@@ -1555,17 +1514,10 @@ impl App {
 
         if self.signin.is_some() {
             content = content.push(secondary("Sign out").on_press(Message::SignOut));
-        } else if browser || from_env {
-            let (label, hint) = if browser {
-                ("Sign in with Nexus Mods", "Approve access in your browser, then return here.")
-            } else {
-                ("Check personal API key", "Using the personal key from NEXUS_API_KEY.")
-            };
-            let mut buttons = row![primary(label).on_press_maybe((!waiting).then_some(Message::SignInStart))].spacing(8);
-            if browser && self.signin_cancel.is_some() {
-                buttons = buttons.push(secondary("Cancel").on_press(Message::SignInCancel));
-            }
-            content = content.push(text(hint).style(style::muted)).push(buttons);
+        } else if from_env {
+            content = content
+                .push(text("Using the personal key from NEXUS_API_KEY.").style(style::muted))
+                .push(primary("Check personal API key").on_press_maybe((!waiting).then_some(Message::CheckConfiguredKey)));
         } else {
             let submit = (!waiting && !self.personal_key.trim().is_empty()).then_some(Message::ConnectPersonalKey);
             let key_input = input("Personal API key", &self.personal_key)
@@ -1573,7 +1525,7 @@ impl App {
                 .on_input_maybe((!waiting).then_some(|key| Message::PersonalKeyChanged(PersonalKeyInput(key))))
                 .on_submit_maybe(submit.clone());
             content = content
-                .push(text("For personal use or testing, copy your Personal API Key from Nexus Mods.").style(style::muted))
+                .push(text("Copy your Personal API Key from Nexus Mods, then paste it below.").style(style::muted))
                 .push(secondary("Open Nexus Mods API Access").on_press(Message::OpenApiAccess))
                 .push(key_input)
                 .push(primary("Connect").on_press_maybe(submit));
@@ -1583,13 +1535,7 @@ impl App {
         }
         content = content.push(text("Automatic mod downloads require Nexus Premium.").size(13).style(style::muted));
 
-        let mut page = column![card(content).padding(28)].spacing(12);
-        if browser {
-            page = page
-                .push(space().height(Fill))
-                .push(ghost("Manage access on nexusmods.com").on_press(Message::OpenAuthorizedApps));
-        }
-        page.into()
+        card(content).padding(28).into()
     }
 
     fn view_home(&self) -> Element<'_, Message> {

@@ -24,6 +24,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::auth;
 use crate::build::cache_dir;
 use crate::create::{migrate_legacy_instance, Paths};
 use crate::installer::{install_single_mod, rmtree, stamp_owner};
@@ -32,7 +33,6 @@ use crate::manifest::load_manifest;
 use crate::mo2ini::{self, fwd, qt_escape, to_windows_path, ExeBlock};
 use crate::naming::sanitize_folder_name;
 use crate::nexus::{http_client, NexusClient};
-use crate::oauth;
 use crate::profile::{self, RenderOptions};
 use crate::reporter::Reporter;
 use crate::sevenzip::extract;
@@ -840,7 +840,7 @@ pub fn install_tools(mo2_dir: &Path, ids: &[String], force: bool, rep: &dyn Repo
     if !unknown.is_empty() {
         bail!("unknown tool id(s): {} (see: c2mo2 tools list)", unknown.join(", "));
     }
-    let client = NexusClient::new(oauth::default_auth());
+    let client = NexusClient::new(auth::default_api_key());
     let mut led = Ledger::load(&mo2_dir);
     let mut ok = true;
     let mut has_companions = false;

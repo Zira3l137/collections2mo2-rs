@@ -29,6 +29,7 @@ use rayon::prelude::*;
 use serde_json::Value;
 
 use crate::archive_inspect::run_inspect;
+use crate::auth;
 use crate::build::{self, run_build, BuildOptions, BUILD_META};
 use crate::categories;
 use crate::downloader::{mo2_game_name, run_download, DownloadOptions, SUPPORTED_SOURCE_TYPES};
@@ -37,7 +38,6 @@ use crate::installer::{run_install, stamp_owner, InstallOptions};
 use crate::ledger::{self, Ledger, SkippedMod};
 use crate::manifest::{fetch_manifest, load_manifest, Manifest};
 use crate::nexus::{CollectionRef, NexusClient, NOT_SIGNED_IN};
-use crate::oauth;
 use crate::optional_mods::{self, OptionalPolicy, Selection};
 use crate::profile::{self, RenderOptions};
 use crate::reporter::Reporter;
@@ -1291,7 +1291,7 @@ pub fn run_create(opts: &CreateOptions, rep: &dyn Reporter) -> RunReport {
             rep.warn(&format!("{}: {w}", paths.downloads().display()));
         }
     }
-    let Some(auth) = oauth::default_auth() else {
+    let Some(auth) = auth::default_api_key() else {
         rep.warn(NOT_SIGNED_IN);
         return RunReport::early(2);
     };

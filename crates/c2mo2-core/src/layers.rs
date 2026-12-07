@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use serde_json::Value;
 
+use crate::auth;
 use crate::build::DEFAULT_MO2_VERSION;
 use crate::create::{add_layer, migrate_instance, migrate_legacy_instance, render_profile, LayerOptions, Paths, Run, RunReport, StageStatus};
 use crate::installer::{rmtree, stamp_owner, InstallFile};
@@ -25,7 +26,6 @@ use crate::ledger::{self, Layer, Ledger};
 use crate::manifest::load_manifest;
 use crate::mo2ini::{self, ExeBlock};
 use crate::nexus::{CollectionRef, NexusClient, NOT_SIGNED_IN};
-use crate::oauth;
 use crate::profile::{build_custom_executables, instance_path, revert_ini_keys};
 use crate::reporter::Reporter;
 use crate::util::read_json;
@@ -64,7 +64,7 @@ pub fn run_add(opts: &AddOptions, rep: &dyn Reporter) -> RunReport {
         ));
         return RunReport::early(2);
     }
-    let Some(auth) = oauth::default_auth() else {
+    let Some(auth) = auth::default_api_key() else {
         rep.warn(NOT_SIGNED_IN);
         return RunReport::early(2);
     };

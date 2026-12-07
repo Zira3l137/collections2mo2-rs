@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use c2mo2_core::api;
 use c2mo2_core::archive_inspect::run_inspect;
+use c2mo2_core::auth;
 use c2mo2_core::build::{run_build, BuildOptions, DEFAULT_MO2_VERSION, DEFAULT_ROOTBUILDER_VERSION};
 use c2mo2_core::create::{migrate_legacy_instance, run_create, CreateOptions, LayerOptions, Paths};
 use c2mo2_core::downloader::{run_download, DownloadOptions};
@@ -17,7 +18,6 @@ use c2mo2_core::layers::{run_add, run_remove, AddOptions, RemoveOptions};
 use c2mo2_core::ledger::Ledger;
 use c2mo2_core::manifest::{fetch_manifest, load_manifest, non_nexus_sources, summarise};
 use c2mo2_core::nexus::{CollectionRef, NexusClient, NexusError, NOT_SIGNED_IN};
-use c2mo2_core::oauth;
 use c2mo2_core::optional_mods::OptionalPolicy;
 use c2mo2_core::profile::{self, parse_resolution_arg, ProfileOptions, RenderOptions};
 use c2mo2_core::reporter::{ConsoleReporter, Reporter};
@@ -166,9 +166,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Sign in to Nexus Mods in your browser
+    /// Verify the saved or configured Nexus Mods personal API key
     Login,
-    /// Forget the stored Nexus Mods sign-in
+    /// Remove the saved Nexus Mods personal API key
     Logout,
     /// Show which Nexus Mods account is signed in
     Whoami,
@@ -503,7 +503,7 @@ enum ToolsCommand {
 }
 
 fn client() -> NexusClient {
-    NexusClient::new(oauth::default_auth())
+    NexusClient::new(auth::default_api_key())
 }
 
 fn fail(msg: impl std::fmt::Display, code: i32) -> i32 {
@@ -626,38 +626,23 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
             Ok(()) => 0,
             Err(e) => fail(format!("{e:#}"), 1),
         },
-        Command::Login => {
-            if oauth::personal_api_key_configured() {
-                println!("Checking your personal Nexus Mods API key...");
-            } else if oauth::client_id().is_some() {
-                println!("Opening your browser to sign in to Nexus Mods...");
-            }
-            match api::sign_in(None, None) {
-                Ok(r) => {
-                    print_signin(&r);
-                    if !r.is_premium {
-                        println!(
-                            "Note: automatic mod downloads need a Nexus Mods Premium account; without one you would have to download every archive by hand."
-                        );
-                    }
-                    0
+        Command::Login => match api::check_signin() {
+            Ok(account) => {
+                print_signin(&account);
+                if !account.is_premium {
+                    println!("Automatic mod downloads need a Nexus Mods Premium account.");
                 }
-                Err(api::ApiError::Cancelled(e)) => {
-                    eprintln!("Cancelled: {e}");
-                    130
-                }
-                Err(e) => fail(e, 1),
+                0
             }
-        }
+            Err(error) => fail(error, 1),
+        },
         Command::Logout => {
             if let Err(error) = api::sign_out() {
                 return fail(error, 1);
             }
             println!("Signed out.");
-            if oauth::personal_api_key_configured() {
+            if auth::api_key_override_configured() {
                 println!("Remove NEXUS_API_KEY from your environment or .env to stop using it.");
-            } else if oauth::client_id().is_some() {
-                println!("You can also revoke this app's access at {}", api::nexus_authorized_apps_url());
             }
             0
         }
@@ -676,7 +661,7 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
             include_optional: _,
             no_optional,
         } => {
-            let Some(auth) = oauth::default_auth() else { return fail(NOT_SIGNED_IN, 2) };
+            let Some(auth) = auth::default_api_key() else { return fail(NOT_SIGNED_IN, 2) };
             let out_dir = out.unwrap_or_else(|| {
                 let abs = std::path::absolute(&manifest).unwrap_or_else(|_| manifest.clone());
                 abs.parent().and_then(Path::parent).unwrap_or(Path::new(".")).join("downloads")

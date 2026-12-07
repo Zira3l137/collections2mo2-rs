@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod archive_inspect;
+pub mod auth;
 pub mod build;
 pub mod categories;
 pub mod create;
@@ -20,7 +21,6 @@ pub mod manifest;
 pub mod mo2ini;
 pub mod naming;
 pub mod nexus;
-pub mod oauth;
 pub mod optional_mods;
 pub mod profile;
 pub mod reporter;

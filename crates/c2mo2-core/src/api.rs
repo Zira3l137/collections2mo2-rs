@@ -2,43 +2,38 @@
 //!
 //! Besides thin wrappers, two kinds of thing live here:
 //!
-//! - **Sign-in helpers** over [`crate::oauth`]: the browser sign-in Nexus requires of a
-//!   public app. The engine picks the sign-in up through `oauth::default_auth()`.
+//! - **Sign-in helpers** to verify and store the user's Nexus Mods API key.
 //! - **GUI-only lookups** (Steam game detection, default instance path, disk usage, path
 //!   warnings) the CLI does not need because it takes `--game-path` and `--out` as
 //!   explicit arguments.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 use once_cell::sync::Lazy;
 use rayon::prelude::*;
 use regex::Regex;
+use reqwest::header::HeaderValue;
 use serde_json::{json, Value};
 
+use crate::auth;
 use crate::create::{self, migrate_legacy_instance, Paths};
 use crate::game_version::{self, VersionStatus};
 use crate::installer::rmtree;
 use crate::ledger::{self, Ledger, SkippedMod};
 use crate::nexus::{CollectionRef, NexusClient, NexusError, NexusResult};
-use crate::oauth;
 use crate::reporter::{NullReporter, Reporter};
 use crate::sevenzip;
 use crate::tools;
 
 /// Something the GUI should show the user, not a bug in the GUI.
 #[derive(Debug, Clone, thiserror::Error)]
-pub enum ApiError {
-    #[error("{0}")]
-    Message(String),
-    #[error("{0}")]
-    Cancelled(String),
-}
+#[error("{0}")]
+pub struct ApiError(String);
 
 impl ApiError {
     fn msg(s: impl Into<String>) -> Self {
-        Self::Message(s.into())
+        Self(s.into())
     }
 }
 
@@ -88,112 +83,58 @@ pub fn init_data_dir() -> Option<PathBuf> {
 
 // ------------------------------------------------------------------------ sign-in
 
-pub fn nexus_authorized_apps_url() -> &'static str {
-    oauth::AUTHORIZED_APPS_URL
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInResult {
     pub name: String,
     pub is_premium: bool,
 }
 
-/// Whether a sign-in exists to try. It may still turn out to be revoked: [`check_signin`].
+/// A key may still be rejected when it is verified with Nexus.
 pub fn has_saved_signin() -> bool {
-    oauth::default_auth().is_some()
-}
-
-/// Run the browser sign-in and confirm the account with Nexus. Setting `cancel` abandons
-/// the wait with [`ApiError::Cancelled`].
-pub fn sign_in(open_url: Option<&dyn Fn(&str)>, cancel: Option<&AtomicBool>) -> ApiResult<SignInResult> {
-    if let Some(key) = oauth::personal_api_key() {
-        key.map_err(|e| ApiError::msg(e.to_string()))?;
-        return check_signin();
-    }
-    if oauth::client_id().is_none() && has_saved_signin() {
-        return check_signin();
-    }
-    if let Err(e) = oauth::login(open_url, cancel) {
-        let text = e.to_string();
-        return Err(if text.contains("cancelled") {
-            ApiError::Cancelled(text)
-        } else {
-            ApiError::msg(text)
-        });
-    }
-    check_signin()
+    auth::api_key_override_configured() || auth::default_api_key().is_some()
 }
 
 /// Verify a pasted key before activating it. The boolean indicates whether the
 /// operating system saved it for future sessions.
 pub fn sign_in_with_personal_key(key: &str) -> ApiResult<(SignInResult, bool)> {
-    if oauth::client_id().is_some() || oauth::personal_api_key_configured() {
-        return Err(ApiError::msg("Use the configured Nexus Mods sign-in for this build."));
+    if auth::api_key_override_configured() {
+        return Err(ApiError::msg("Remove NEXUS_API_KEY from the environment or .env to connect with a pasted key."));
     }
-    let key = oauth::parse_personal_api_key(key).map_err(|error| ApiError::msg(error.to_string()))?;
-    let account = validate_signin(oauth::NexusAuth::PersonalApiKey(key.clone())).map_err(personal_signin_error)?;
-    let stored = oauth::remember_personal_key(key);
+    let key = auth::parse_personal_api_key(key).map_err(|error| ApiError::msg(error.to_string()))?;
+    let account = validate_signin(key.clone()).map_err(personal_signin_error)?;
+    let stored = auth::remember_personal_key(key);
     Ok((account, stored))
 }
 
 pub fn sign_out() -> ApiResult<()> {
-    if oauth::client_id().is_none() {
-        oauth::forget_personal_key().map_err(|_| ApiError::msg("Could not remove the saved key from the system credential store."))?;
-    } else {
-        oauth::sign_out(true);
-    }
-    Ok(())
+    auth::forget_personal_key().map_err(|_| ApiError::msg("Could not remove the saved key from the system credential store."))
 }
 
 fn personal_signin_error(error: NexusError) -> ApiError {
     match error {
         NexusError::AuthRequired(_) => ApiError::msg("Nexus Mods rejected the personal API key. Copy the key from your Nexus Mods API Access page."),
-        other => signin_request_error(other),
+        other => ApiError::msg(format!("Could not verify your Nexus Mods account: {other}")),
     }
 }
 
-fn signin_request_error(error: NexusError) -> ApiError {
-    ApiError::msg(format!("Could not verify your Nexus Mods account: {error}"))
-}
-
-/// Verify the active credential and discard a revoked saved sign-in.
+/// Verify the active key and discard a revoked saved key.
 pub fn check_signin() -> ApiResult<SignInResult> {
-    let auth = oauth::default_auth().ok_or_else(|| ApiError::msg("Not signed in to Nexus Mods."))?;
-    let personal = matches!(auth, oauth::NexusAuth::PersonalApiKey(_));
-    match validate_signin(auth) {
-        Err(error) if personal => {
-            if error.is_auth() && !oauth::personal_api_key_configured() {
-                let _ = oauth::forget_personal_key();
-            }
-            Err(personal_signin_error(error))
+    let key = auth::current_api_key()
+        .map_err(|error| ApiError::msg(error.to_string()))?
+        .ok_or_else(|| ApiError::msg(crate::nexus::SIGN_IN_HINT))?;
+    validate_signin(key).map_err(|error| {
+        if error.is_auth() && !auth::api_key_override_configured() {
+            let _ = auth::forget_personal_key();
         }
-        Err(NexusError::AuthRequired(_)) => {
-            oauth::sign_out(false);
-            Err(ApiError::msg("Nexus Mods no longer accepts this sign-in. Sign in again."))
-        }
-        Err(error) => Err(signin_request_error(error)),
-        Ok(account) => Ok(account),
-    }
+        personal_signin_error(error)
+    })
 }
 
-fn validate_signin(auth: oauth::NexusAuth) -> NexusResult<SignInResult> {
-    let bearer = match &auth {
-        oauth::NexusAuth::Bearer(auth) => Some(auth.clone()),
-        oauth::NexusAuth::PersonalApiKey(_) => None,
-    };
-    let client = NexusClient::new(Some(auth));
+fn validate_signin(key: HeaderValue) -> NexusResult<SignInResult> {
+    let client = NexusClient::new(Some(key));
     let body = client.get_v1_json("/v1/users/validate.json", 1)?;
-    let tokens = bearer.map(|auth| auth.tokens());
-    let mut name = body.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("?").to_string();
-    if name == "?" {
-        if let Some(u) = tokens.as_ref().and_then(|tokens| tokens.username()) {
-            name = u;
-        }
-    }
-    let is_premium = match body.get("is_premium") {
-        Some(v) => v.as_bool().unwrap_or(false),
-        None => tokens.and_then(|tokens| tokens.is_premium()).unwrap_or(false),
-    };
+    let name = body.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("?").to_owned();
+    let is_premium = body.get("is_premium").and_then(Value::as_bool).unwrap_or(false);
     Ok(SignInResult { name, is_premium })
 }
 
@@ -262,7 +203,7 @@ fn as_i64(v: Option<&Value>) -> Option<i64> {
 /// there is one but is not required.
 pub fn fetch_collection_summary(url: &str, revision: Option<i64>) -> ApiResult<CollectionSummary> {
     let cref = CollectionRef::parse(url).map_err(|e| ApiError::msg(e.to_string()))?;
-    let client = NexusClient::new(oauth::default_auth());
+    let client = NexusClient::new(auth::default_api_key());
     let data = client
         .graphql(SUMMARY_QUERY, json!({"slug": cref.slug, "revision": revision}))
         .map_err(|e| ApiError::msg(e.to_string()))?;
@@ -595,7 +536,7 @@ pub fn load_instance(instance_dir: &Path) -> ApiResult<InstanceSummary> {
     }
     let led = Ledger::load(&paths.out);
     let game = &led.data.game;
-    let client = NexusClient::new(oauth::default_auth());
+    let client = NexusClient::new(auth::default_api_key());
     let domain = game.domain.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| "unknown".into());
     let latest: Vec<Option<i64>> = led
         .data

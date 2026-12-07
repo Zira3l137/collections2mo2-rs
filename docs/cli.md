@@ -5,6 +5,7 @@ below directly from Clap, so this file should never drift far from the real thin
 Options are grouped the way the commands are meant to be used, not the order they're
 registered in.
 
+- [Nexus Mods sign-in](#nexus-mods-sign-in)
 - [Pipeline](#pipeline) - `create`: one command, a full instance
 - [Instance lifecycle](#instance-lifecycle) - `add`, `remove`, `update`, `status`,
   `profile-instance`
@@ -14,6 +15,19 @@ registered in.
   `install`, `profile`, `build`
 
 All paths accept forward or back slashes; quote any path with spaces.
+
+## Nexus Mods sign-in
+
+The CLI uses the personal API key saved by the GUI. To use the CLI on its own, set
+`NEXUS_API_KEY` in your environment or a private `.env` in the working directory.
+
+| Command | What it does |
+| --- | --- |
+| `c2mo2 login` | Verifies the saved or configured key |
+| `c2mo2 whoami` | Shows the account and its Premium status |
+| `c2mo2 logout` | Clears the saved key from the system credential store |
+
+To stop using an explicit key override, remove the `NEXUS_API_KEY` setting.
 
 ## Pipeline
 

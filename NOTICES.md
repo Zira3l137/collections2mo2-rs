@@ -16,12 +16,11 @@ in `Cargo.lock`. The direct dependencies:
 | clap | MIT OR Apache-2.0 | command-line parsing |
 | rayon | MIT OR Apache-2.0 | data parallelism |
 | reqwest (rustls, webpki-roots) | MIT OR Apache-2.0 (webpki-roots: CDLA-Permissive-2.0) | HTTPS |
-| tiny_http | MIT OR Apache-2.0 | the OAuth loopback callback |
-| keyring | MIT OR Apache-2.0 | the sign-in token store |
+| keyring | MIT OR Apache-2.0 | the personal API key store |
 | zip, flate2 | MIT; MIT OR Apache-2.0 | in-process zip handling |
 | roxmltree | MIT OR Apache-2.0 | FOMOD `ModuleConfig.xml` |
 | serde, serde_json, indexmap | MIT OR Apache-2.0 | JSON |
-| md-5, sha1, sha2, crc32fast | MIT OR Apache-2.0 | hashing |
+| md-5, sha1, crc32fast | MIT OR Apache-2.0 | hashing |
 | regex, chrono, walkdir, dirs, open, winreg, windows-sys | MIT and/or Apache-2.0, Unlicense/MIT | utilities |
 
 Every crate in the full dependency graph is under a permissive licence (MIT, Apache-2.0,

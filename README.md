@@ -40,18 +40,28 @@ path such as `D:/GTS`.
 
 ## Connect to Nexus Mods
 
-Browser sign-in requires an OAuth client ID issued to **collections2mo2-rs** by Nexus
-Mods. With that ID configured, use **Sign in with Nexus Mods** in the wizard or run
-`c2mo2 login`. See [registration and build setup](docs/development.md#nexus-application-registration).
+### Personal API key in the GUI
 
-For personal use or testing before registration, open the wizard and click
-**Open Nexus Mods API Access**. Copy your **Personal API Key**, paste it into
-the wizard, and click **Connect**. The wizard verifies the key with Nexus and
-saves it in your system credential store. The CLI can use the saved key or a
-`NEXUS_API_KEY` environment variable. `c2mo2 whoami` checks the account and
-its Premium status.
+Launch `c2mo2-gui.exe` and follow these steps on the **Sign in** page.
+
+1. Click **Open Nexus Mods API Access**. Sign in to Nexus Mods in your browser if prompted.
+2. Find **Personal API Key** on that page. Generate a key if needed, then copy it.
+3. Return to the wizard, paste the key into the **Personal API key** field, and click **Connect**.
+4. When your Nexus account name appears, click **Continue**.
+
+You can also open the [Nexus Mods API Access page](https://www.nexusmods.com/users/myaccount?tab=api%20access) directly.
+
+The wizard verifies your key and saves it in the system credential store for future launches.
+If the store is unavailable, the key works until you close the app. Use **Account** → **Sign out**
+to remove the saved key from the app.
 
 **Nexus Premium is required for automatic mod downloads.**
+
+### CLI
+
+The CLI uses the key saved by the wizard. For a CLI-only setup, set `NEXUS_API_KEY` in
+your environment or a private `.env` in the working directory, then run `c2mo2 login`.
+Run `c2mo2 whoami` to check your account and Premium status.
 
 ## Build an instance
 

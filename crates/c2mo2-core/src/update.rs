@@ -23,6 +23,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::archive_inspect::run_inspect;
+use crate::auth;
 use crate::build::DEFAULT_MO2_VERSION;
 use crate::categories;
 use crate::create::{
@@ -35,7 +36,6 @@ use crate::ledger::{self, Layer, Ledger, SkippedMod};
 use crate::manifest::{fetch_manifest, load_manifest, Manifest, Mod};
 use crate::naming::assign_folder_names;
 use crate::nexus::{CollectionRef, NexusClient, NOT_SIGNED_IN};
-use crate::oauth;
 use crate::optional_mods::{self, OptionalPolicy, Selection};
 use crate::profile::{instance_path, revert_ini_keys};
 use crate::reporter::Reporter;
@@ -784,7 +784,7 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
         rep.warn(&format!("{} is not a c2mo2 instance ({} not found)", paths.out.display(), ledger::LEDGER_NAME));
         return Ok(2);
     }
-    let Some(auth) = oauth::default_auth() else {
+    let Some(auth) = auth::default_api_key() else {
         rep.warn(NOT_SIGNED_IN);
         return Ok(2);
     };
@@ -1458,7 +1458,7 @@ pub fn instance_status(instance: &Path, offline: bool, rep: &dyn Reporter) -> Re
     let led = Ledger::load(&paths.out); // never saved
     let game = &led.data.game;
     let owners = led.scan_mods_dir(Some(&paths.mods()));
-    let client = (!offline).then(|| NexusClient::new(oauth::default_auth()));
+    let client = (!offline).then(|| NexusClient::new(auth::default_api_key()));
     use rayon::prelude::*;
     let latest: Vec<(Option<i64>, Option<String>)> = led
         .data
