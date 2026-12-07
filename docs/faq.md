@@ -276,11 +276,32 @@ in your environment or `.env`, remove that setting and restart to stop using it.
 
 ## What happens if a collection pins a file that's since been deleted from Nexus?
 
-The download 404s and the run stops by default, since a missing pinned file usually
-means something about the mod list changed underneath the curator. Pass
-`--allow-missing` to carry on without it - those mods are listed in the summary
-instead. An MD5 mismatch (the file exists but isn't the one the collection expects)
-still stops the run either way; that's a different, more serious kind of problem.
+Nexus answers 404 for it. After the other downloads, `c2mo2` asks for that file the
+same way it asks for a mod from outside Nexus Mods (see
+[below](#the-collection-has-a-mod-from-outside-nexus-mods)). The prompt
+links the mod's files tab and shows what Nexus answered. If you already downloaded the
+file into the instance's `downloads` folder or your Downloads folder, it is found there.
+A file whose md5 matches the collection's is used without asking.
+
+A file that looks right but cannot be verified is shown with the reason, and you choose
+**Use it anyway** or **Skip this mod**. It looks right when it has the collection's
+file name, the Nexus `<name>-<mod id>-<version>` naming, or the right size. It cannot be
+verified when it is a newer or older release with a different md5, or when the
+collection gives no md5 to check against. A file you used anyway is remembered, so the
+next run does not ask again unless the file changes. The mod may not install as the
+curator intended, because FOMOD choices are recorded for the original file.
+
+Without a terminal or window nobody can be asked, so the run stops unless you pass
+`--allow-missing`. Those mods are then listed in the summary. A mod you skip at the
+prompt never needs a flag. An MD5 mismatch on a file Nexus did serve still stops the
+run either way; that is a different, more serious kind of problem.
+
+## A tool such as BethINI Pie failed with "No Mod Found"
+
+Version 0.2.2 and earlier asked Nexus for every mod under the collection's game. Tools such
+as BethINI Pie live in Nexus's non-game section (`nexusmods.com/site/mods/631`), so
+Nexus answered `404 No Mod Found: 631`. Each mod's own section is used now, and these
+download like any other mod.
 
 ## The collection has a mod from outside Nexus Mods
 

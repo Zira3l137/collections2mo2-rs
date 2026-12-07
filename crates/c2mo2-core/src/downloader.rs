@@ -57,6 +57,25 @@ pub const MO2_GAME_NAMES: [(&str, &str); 13] = [
     ("enderalspecialedition", "EnderalSE"),
 ];
 
+/// The Nexus domain a mod's files live under: its own `domainName` (tools such as
+/// BethINI are under `site`), else the collection's game.
+pub fn mod_domain<'a>(m: &'a Mod, collection_domain: &'a str) -> &'a str {
+    match m.domain_name.trim() {
+        "" => collection_domain,
+        d => d,
+    }
+}
+
+/// The `gameName` for a `.meta`: the instance's MO2 game for the collection's own game,
+/// the MO2 name of another game, or the bare domain (`site`) Mod Organizer and
+/// Wabbajack use for Nexus's non-game section.
+fn meta_game_name(domain: &str, collection_domain: &str, game_name: &str) -> String {
+    if domain.eq_ignore_ascii_case(collection_domain) {
+        return game_name.into();
+    }
+    mo2_game_name(domain).map(str::to_string).unwrap_or_else(|_| domain.to_string())
+}
+
 pub fn mo2_game_name(domain: &str) -> Result<&'static str, NexusError> {
     MO2_GAME_NAMES.iter().find(|(d, _)| *d == domain).map(|(_, n)| *n).ok_or_else(|| {
         let mut all: Vec<&str> = MO2_GAME_NAMES.iter().map(|(d, _)| *d).collect();
@@ -122,6 +141,12 @@ pub struct DownloadEntry {
     /// A manual download the user chose to go without when asked.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub user_skipped: bool,
+    /// Why the archive could not be verified, when the user chose to use it anyway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
+    /// Nexus would not serve this file, but its page might: ask the user for it.
+    #[serde(skip)]
+    pub fetch_by_hand: bool,
 }
 
 impl Default for DownloadEntry {
@@ -145,6 +170,8 @@ impl Default for DownloadEntry {
             source_type: "nexus".into(),
             url: None,
             user_skipped: false,
+            unverified: None,
+            fetch_by_hand: false,
         }
     }
 }
@@ -460,9 +487,12 @@ fn download_nexus(ctx: &Ctx, m: &Mod) -> DownloadEntry {
     };
     entry.mod_id = Some(mod_id);
     entry.file_id = Some(file_id);
-    let info = match ctx.client.mod_file_info(ctx.domain, mod_id, file_id) {
+    let domain = mod_domain(m, ctx.domain);
+    let meta_game = meta_game_name(domain, ctx.domain, ctx.game_name);
+    let info = match ctx.client.mod_file_info(domain, mod_id, file_id) {
         Ok(i) => i,
         Err(e) => {
+            entry.fetch_by_hand = e.is_not_found();
             entry.error = Some(format!("file info failed: {e}"));
             return entry;
         }
@@ -476,12 +506,13 @@ fn download_nexus(ctx: &Ctx, m: &Mod) -> DownloadEntry {
     entry.path = Some(dest.to_string_lossy().into_owned());
     let expected = m.source.md5.as_deref();
     if already_downloaded(&dest, expected, &mut entry) {
-        let _ = write_meta_nexus(m, &info, &dest, ctx.game_name, mod_id, file_id);
+        let _ = write_meta_nexus(m, &info, &dest, &meta_game, mod_id, file_id);
         return entry;
     }
-    let url = match ctx.client.mod_file_download_url(ctx.domain, mod_id, file_id) {
+    let url = match ctx.client.mod_file_download_url(domain, mod_id, file_id) {
         Ok(u) => u,
         Err(e) => {
+            entry.fetch_by_hand = e.is_not_found();
             entry.error = Some(format!("download link failed: {e}"));
             return entry;
         }
@@ -491,7 +522,7 @@ fn download_nexus(ctx: &Ctx, m: &Mod) -> DownloadEntry {
         Ok(actual) => {
             finalize(&dest, &file_name, ctx.out_dir, expected, &actual, &mut entry);
             if entry.status == DownloadStatus::Ok {
-                let _ = write_meta_nexus(m, &info, &dest, ctx.game_name, mod_id, file_id);
+                let _ = write_meta_nexus(m, &info, &dest, &meta_game, mod_id, file_id);
             }
         }
         Err(e) => {
@@ -791,6 +822,7 @@ fn log_entry(e: &DownloadEntry) {
             file = ?e.file_name,
             url = ?url,
             user_skipped = e.user_skipped,
+            unverified = ?e.unverified,
             error = e.error.as_deref().unwrap_or(""),
             "archive not downloaded"
         ),
@@ -832,6 +864,17 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
         selected_optional: opts.selected_optional.cloned(),
     };
     let downloads_json = opts.json_path.map(Path::to_path_buf).unwrap_or_else(|| opts.out_dir.join("downloads.json"));
+    // Files the user chose to use without verification last time: not asked again.
+    let accepted: std::collections::HashMap<(String, String), (PathBuf, String)> = crate::util::read_json::<RunState>(&downloads_json)
+        .map(|prev| {
+            prev.entries
+                .into_iter()
+                .filter(|e| e.unverified.is_some() && e.status.is_present())
+                .filter_map(|e| Some(((e.tag.unwrap_or_default(), e.name), (PathBuf::from(e.path?), e.md5?))))
+                .collect()
+        })
+        .unwrap_or_default();
+    let accepted_for = |m: &Mod| accepted.get(&(m.source.tag.clone().unwrap_or_default(), m.name.clone())).cloned();
     let total = selected.len();
     if total == 0 {
         write_json(&downloads_json, &state)?;
@@ -893,7 +936,8 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
             finder.dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
         ));
         for (i, m) in manual.iter().enumerate() {
-            let req = manual_downloads::ManualDownload::for_mod(m, i + 1, manual.len(), finder.dirs().to_vec());
+            let mut req = manual_downloads::ManualDownload::for_mod(m, i + 1, manual.len(), finder.dirs().to_vec());
+            req.accepted = accepted_for(m);
             match manual_downloads::obtain(m, req, opts.out_dir, game_name, &finder, rep) {
                 Ok(entry) => {
                     let bytes = entry.size.filter(|_| entry.status.is_present()).unwrap_or(0);
@@ -906,6 +950,7 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
             }
         }
     }
+    let by_hand: Mutex<Vec<(&Mod, DownloadEntry)>> = Mutex::new(vec![]);
     if !stopped && !rep.cancelled() {
         crate::util::pool(jobs).install(|| {
             // `try_for_each` stops handing out new mods once the user cancels.
@@ -914,6 +959,11 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
                     return Err(());
                 }
                 let entry = download_mod(&ctx, m);
+                if entry.fetch_by_hand {
+                    tracing::warn!(name = %entry.name, error = ?entry.error, "Nexus will not serve this file; asking for it after the other downloads");
+                    by_hand.lock().push((*m, entry));
+                    return Ok(());
+                }
                 let extra = if entry.status == DownloadStatus::Skipped {
                     entry.size.unwrap_or(0)
                 } else {
@@ -923,6 +973,45 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
                 Ok(())
             });
         });
+    }
+    // Files Nexus would not serve, one at a time after the unattended part: the user
+    // may have them, or can get them from the mod's page.
+    let mut by_hand = by_hand.into_inner();
+    by_hand.sort_by_key(|(m, _)| manifest.mods.iter().position(|x| std::ptr::eq(x, *m)));
+    if !by_hand.is_empty() && !stopped && !rep.cancelled() {
+        let finder = manual_downloads::Finder::new(opts.out_dir, opts.manual_dir);
+        rep.log(&format!(
+            "{} file(s) could not be downloaded from Nexus Mods; looking for them in {}",
+            by_hand.len(),
+            finder.dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
+        let count = by_hand.len();
+        for (i, (m, failed)) in by_hand.into_iter().enumerate() {
+            if stopped {
+                record(failed, 0);
+                continue;
+            }
+            let domain = mod_domain(m, &domain);
+            let nexus = manual_downloads::NexusFile {
+                domain: domain.to_string(),
+                mod_id: failed.mod_id.unwrap_or_default(),
+                file_id: failed.file_id.unwrap_or_default(),
+                meta_game: meta_game_name(domain, ctx.domain, game_name),
+                error: failed.error.clone().unwrap_or_default(),
+            };
+            let mut req = manual_downloads::ManualDownload::for_nexus_failure(m, nexus, i + 1, count, finder.dirs().to_vec());
+            req.accepted = accepted_for(m);
+            match manual_downloads::obtain(m, req, opts.out_dir, game_name, &finder, rep) {
+                Ok(entry) => {
+                    let bytes = entry.size.filter(|_| entry.status.is_present()).unwrap_or(0);
+                    record(entry, bytes);
+                }
+                Err(manual_downloads::Cancelled) => {
+                    stopped = true;
+                    record(failed, 0);
+                }
+            }
+        }
     }
     let mut state = shared.into_inner();
     if stopped || rep.cancelled() {
@@ -1175,6 +1264,26 @@ mod tests {
         assert!(failures.unavailable[0].1.contains("github.com/example"));
         assert!(!failures.allowed(false, false));
         assert!(failures.allowed(true, false));
+    }
+
+    #[test]
+    fn a_mod_hosted_under_another_nexus_section_uses_its_own_domain() {
+        let tool = m(serde_json::json!({"name": "Bethini Pie", "domainName": "site", "source": {"type": "nexus", "modId": 631, "fileId": 6848}}));
+        let plain = m(serde_json::json!({"name": "SkyUI", "source": {"type": "nexus", "modId": 12604, "fileId": 1}}));
+        assert_eq!(mod_domain(&tool, "skyrimspecialedition"), "site");
+        assert_eq!(mod_domain(&plain, "skyrimspecialedition"), "skyrimspecialedition");
+        assert_eq!(meta_game_name("site", "skyrimspecialedition", "SkyrimSE"), "site");
+        assert_eq!(meta_game_name("skyrimspecialedition", "skyrimspecialedition", "SkyrimSE"), "SkyrimSE");
+        assert_eq!(meta_game_name("skyrim", "skyrimspecialedition", "SkyrimSE"), "Skyrim");
+    }
+
+    #[test]
+    fn only_not_found_answers_send_a_file_to_the_user() {
+        let gone = NexusError::Api("Nexus API: HTTP 404 Not Found from https://x: No Mod Found: 631".into());
+        let limited = NexusError::Api("Nexus API: HTTP 429 Too Many Requests from https://x: slow down".into());
+        assert!(gone.is_not_found());
+        assert!(!limited.is_not_found());
+        assert!(!NexusError::AuthRequired("Premium required".into()).is_not_found());
     }
 
     #[test]

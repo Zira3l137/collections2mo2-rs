@@ -244,6 +244,8 @@ pub enum Message {
     ManualPicked(Option<PathBuf>),
     ManualRescan,
     ManualSkip,
+    /// Use the file shown as found but unverified.
+    ManualUseAnyway,
     /// Run a layer again at its installed revision, to pick up mods it went without.
     RetryLayer(usize),
     LaunchMo2,
@@ -999,6 +1001,15 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ManualUseAnyway => {
+                if let Some(prompt) = self.manual_prompt.take() {
+                    match prompt.request.unverified.as_ref().map(|u| u.path.clone()) {
+                        Some(path) => prompt.answer(ManualAnswer::UseAnyway(path)),
+                        None => self.manual_prompt = Some(prompt),
+                    }
+                }
+                Task::none()
+            }
             Message::CancelOperation => {
                 self.optional_prompt = None;
                 self.manual_prompt = None;
@@ -1654,26 +1665,61 @@ impl App {
         }
         let watched: Vec<String> = r.searched.iter().map(|d| d.display().to_string()).collect();
         file = file.push(row![text("Watching").size(13).style(style::muted).width(90), text(watched.join("\n")).size(13)]);
-        let mut col = column![
-            column![
-                text("Download a mod by hand").size(26).font(style::BOLD),
-                text(format!(
+        let (title, why) = match &r.nexus {
+            Some(_) => (
+                "Nexus Mods would not serve a file",
+                format!(
+                    "{} of {} -- Nexus Mods refused to hand out {} for automatic download. Its page may still offer it in a browser.",
+                    r.position,
+                    r.count,
+                    r.label()
+                ),
+            ),
+            None => (
+                "Download a mod by hand",
+                format!(
                     "{} of {} -- {} is not hosted on Nexus Mods, so it cannot be downloaded for you.",
                     r.position,
                     r.count,
                     r.label()
-                ))
-                .size(14)
-                .style(style::muted),
-            ]
-            .spacing(4),
-            card(steps),
-            section("The file the collection expects", file),
-        ]
-        .spacing(16);
+                ),
+            ),
+        };
+        let mut col = column![column![text(title).size(26).font(style::BOLD), text(why).size(14).style(style::muted)].spacing(4)].spacing(16);
+        if let Some(u) = &r.unverified {
+            col = col.push(
+                container(
+                    row![
+                        column![
+                            text("Found a file that could not be verified").size(14).font(style::BOLD),
+                            text(u.path.display().to_string()).size(13),
+                            text(format!(
+                                "{}. The mod may not install or work as the curator intended. Use it only if you are sure it is the right mod.",
+                                capitalize(u.why.trim_end_matches('.'))
+                            ))
+                            .size(13)
+                            .style(style::muted),
+                        ]
+                        .spacing(4)
+                        .width(Fill),
+                        secondary("Use it anyway").on_press(Message::ManualUseAnyway),
+                    ]
+                    .spacing(12)
+                    .align_y(Center),
+                )
+                .padding([10, 14])
+                .width(Fill)
+                .style(style::notice(style::WARNING)),
+            );
+        }
         if let Some(problem) = &r.problem {
             col = col.push(notice(problem.clone(), style::DANGER));
         }
+        col = col.push(card(steps));
+        if let Some(n) = &r.nexus {
+            col = col.push(notice(format!("Nexus Mods answered: {}", n.error), style::WARNING));
+        }
+        col = col.push(section("The file the collection expects", file));
         column![
             scroll(col),
             row![

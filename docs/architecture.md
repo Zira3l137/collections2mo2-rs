@@ -227,6 +227,26 @@ gitignored. Never print `.env` contents or the API key.
   so a re-run looks and asks again. `api::fetch_collection_summary` reads the revision's
   `externalResources` so the GUI can list them before the build.
 
+- Every mod carries its own `domainName`, which is not always the collection's game:
+  tools such as BethINI Pie live in Nexus's non-game section, `site`
+  (`nexusmods.com/site/mods/631`). `downloader::mod_domain` picks the mod's own domain
+  for the v1 file-info and download-link calls; asking under the collection's game
+  answers 404 "No Mod Found". The archive's `.meta` gets `gameName=site` (or the other
+  game's MO2 name) so Mod Organizer and Wabbajack resolve it.
+
+- A Nexus file the API will not serve (`NexusError::is_not_found`: 404 or 410 from file
+  info or the download link) is set aside during the parallel downloads
+  (`DownloadEntry::fetch_by_hand`) and then goes through `manual_downloads::obtain` like
+  a `browse` mod, one at a time, with `ManualDownload::nexus` set: the prompt links the
+  mod's files tab and shows what Nexus answered, and the `.meta` keeps the Nexus ids.
+  Auth, Premium and rate-limit failures never prompt: they would prompt for every mod.
+  Unattended, the entry stays `error` with a hint. `Finder::find_unverified` also offers
+  files that look right but cannot be verified: the curator's file name, the Nexus
+  `-<mod id>-` naming, or the right size, with a different md5 or none to compare. The
+  user may answer `ManualAnswer::UseAnyway`; the entry then records why in
+  `unverified`, and the next run reuses that file without asking while its md5 is
+  unchanged.
+
 - A `source.type == "bundle"` mod is one the curator packed into the collection archive
   itself: the manifest gives it a `fileExpression`, a `logicalFilename` and a `tag`, but
   no `modId`, no `fileId` and no `md5`. `fetch` already unpacks the whole archive, so

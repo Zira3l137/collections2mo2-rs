@@ -143,7 +143,18 @@ impl Reporter for ConsoleReporter {
         if !io::stdin().is_terminal() {
             return ManualAnswer::NotAsked;
         }
-        self.write(&format!("\nManual download {} of {}: {}", req.position, req.count, req.label()));
+        match &req.nexus {
+            Some(n) => {
+                self.write(&format!(
+                    "\nNexus Mods would not serve a file ({} of {}): {}",
+                    req.position,
+                    req.count,
+                    req.label()
+                ));
+                self.write(&format!("  Nexus said:    {}", n.error));
+            }
+            None => self.write(&format!("\nManual download {} of {}: {}", req.position, req.count, req.label())),
+        }
         self.write(&format!("  Get it from:   {}", req.source_hint()));
         if !req.instructions.is_empty() {
             self.write(&format!("  Curator's note: {}", req.instructions));
@@ -166,6 +177,10 @@ impl Reporter for ConsoleReporter {
         if let Some(problem) = &req.problem {
             eprintln!("  ! {problem}");
         }
+        if let Some(u) = &req.unverified {
+            eprintln!("  ! Found {}, but it could not be verified: {}", u.path.display(), u.why);
+            eprintln!("    Type 'y' to use it anyway.");
+        }
         print!("Download it, then press Enter to look again, or type the file's path; 's' skips this mod, 'q' cancels: ");
         if io::stdout().flush().is_err() {
             return ManualAnswer::NotAsked;
@@ -181,6 +196,7 @@ impl Reporter for ConsoleReporter {
             "" => ManualAnswer::Rescan,
             "s" => ManualAnswer::Skip,
             "q" => ManualAnswer::Cancel,
+            "y" if req.unverified.is_some() => ManualAnswer::UseAnyway(req.unverified.as_ref().map(|u| u.path.clone()).unwrap_or_default()),
             _ => ManualAnswer::File(PathBuf::from(answer)),
         }
     }

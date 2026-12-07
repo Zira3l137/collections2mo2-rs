@@ -47,6 +47,12 @@ impl NexusError {
     pub fn is_auth(&self) -> bool {
         matches!(self, Self::AuthRequired(_))
     }
+
+    /// Nexus answered that the file or mod is not there (404 or 410): hidden, removed
+    /// or moved. Its page may still offer it to a browser; retrying will not.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Api(m) if m.contains(": HTTP 404 ") || m.contains(": HTTP 410 "))
+    }
 }
 
 pub type NexusResult<T> = Result<T, NexusError>;

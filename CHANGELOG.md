@@ -20,6 +20,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   such files. A skipped one is listed at the end and on the Manage page, whose new
   **Try again** button runs the layer again to add it.
 - Re-running the base collection with `add` keeps it the base layer.
+- Download mods from the Nexus section the collection records for them. Tools such as
+  BethINI Pie live under `site`, not the game, and used to fail with
+  `404 No Mod Found`.
+- A Nexus file the API will not serve (404 or 410) no longer just fails. After the other
+  downloads, the user is asked for it with a link to the mod's files tab, and a copy
+  already in the downloads or Downloads folder is picked up by itself.
+- A file that looks like the right download but cannot be verified (a different md5,
+  or no md5 in the collection) is shown with the reason, and the user can use it anyway
+  or skip the mod. The choice is remembered for later runs while the file is unchanged.
 - Write a log file beside the executable (`c2mo2.log`, `c2mo2-gui.log`) with each stage,
   every failed download or install and its reason, Nexus HTTP errors with the server's
   message, 7-Zip's error output and crash backtraces. Each failure is also shown in the

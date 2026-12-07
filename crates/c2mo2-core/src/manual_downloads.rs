@@ -6,6 +6,11 @@
 //! own Downloads folder, asks the user through the [`Reporter`] when it is not there yet,
 //! checks it against the curator's md5 and links it into the downloads folder, where the
 //! rest of the pipeline treats it like any other archive.
+//!
+//! The same path catches a Nexus file the API would not serve (a 404 for a hidden or
+//! moved file, a missing Premium download link): the user can fetch it from the files
+//! page and the run picks it up. A file that cannot be verified, because its md5
+//! differs or the collection gives none, is shown to the user, who can use it anyway.
 
 use std::collections::HashMap;
 use std::fs;
@@ -54,6 +59,39 @@ pub struct ManualDownload {
     pub searched: Vec<PathBuf>,
     /// Why the file offered last was refused, or why a rescan found nothing.
     pub problem: Option<String>,
+    /// Set when this is a Nexus file the API would not serve, rather than a mod the
+    /// curator links to elsewhere.
+    pub nexus: Option<NexusFile>,
+    /// A file that looks like this download but could not be verified; the user may
+    /// use it anyway ([`ManualAnswer::UseAnyway`]).
+    pub unverified: Option<Unverified>,
+    /// A file the user accepted without verification on an earlier run, with its md5:
+    /// used again without asking while it is unchanged.
+    pub accepted: Option<(PathBuf, String)>,
+}
+
+/// The Nexus file behind a [`ManualDownload`] that the API would not serve.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NexusFile {
+    pub domain: String,
+    pub mod_id: i64,
+    pub file_id: i64,
+    /// The game name for the archive's `.meta` (`SkyrimSE`, or `site` for tools).
+    pub meta_game: String,
+    /// What the API answered.
+    pub error: String,
+}
+
+/// A candidate file and why it could not be verified.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unverified {
+    pub path: PathBuf,
+    pub why: String,
+}
+
+/// The files tab of a mod page on Nexus Mods, scrolled to one file.
+pub fn nexus_file_page(domain: &str, mod_id: i64, file_id: i64) -> String {
+    format!("https://www.nexusmods.com/{domain}/mods/{mod_id}?tab=files&file_id={file_id}")
 }
 
 impl ManualDownload {
@@ -87,7 +125,19 @@ impl ManualDownload {
             count,
             searched,
             problem: None,
+            nexus: None,
+            unverified: None,
+            accepted: None,
         }
+    }
+
+    /// The request for a Nexus file the API would not serve: the user downloads it from
+    /// the mod's files page instead.
+    pub fn for_nexus_failure(m: &Mod, nexus: NexusFile, position: usize, count: usize, searched: Vec<PathBuf>) -> Self {
+        let mut req = Self::for_mod(m, position, count, searched);
+        req.url = Some(nexus_file_page(&nexus.domain, nexus.mod_id, nexus.file_id));
+        req.nexus = Some(nexus);
+        req
     }
 
     /// `name (version)`, for prompts and logs.
@@ -122,6 +172,8 @@ pub enum ManualAnswer {
     /// Nobody can be asked (no terminal, no window); the mod is left out and the run
     /// treats it as an archive that could not be downloaded.
     NotAsked,
+    /// Use this file although it could not be verified ([`ManualDownload::unverified`]).
+    UseAnyway(PathBuf),
 }
 
 /// The run stopped because the user cancelled at a manual-download prompt.
@@ -135,6 +187,17 @@ fn archive_name_in_url(url: &str) -> Option<String> {
     let name = percent_encoding::percent_decode_str(last).decode_utf8_lossy().into_owned();
     let ext = Path::new(&name).extension()?.to_string_lossy().to_ascii_lowercase();
     ARCHIVE_EXTENSIONS.contains(&ext.as_str()).then_some(name)
+}
+
+fn is_archive_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| ARCHIVE_EXTENSIONS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+
+/// Whether `name` follows the Nexus download naming, `<name>-<mod id>-<version>...`.
+fn has_nexus_mod_id(name: &str, mod_id: i64) -> bool {
+    name.contains(&format!("-{mod_id}-")) || name.contains(&format!(" {mod_id} "))
 }
 
 fn looks_incomplete(name: &str) -> bool {
@@ -205,8 +268,8 @@ impl Finder {
     /// With a known md5 only an exact match counts; files are hashed only when their
     /// size (or, if no size is known, their name) matches, so a large Downloads folder
     /// costs a directory listing. In the `--manual-dir` folder every archive is a
-    /// candidate. Without an md5 a file counts when its name matches the curator's
-    /// archive name and its size matches too, if known.
+    /// candidate. Without an md5 a file counts when its name and size both match the
+    /// curator's; a name alone is only a [`Finder::find_unverified`] candidate.
     pub fn find(&self, req: &ManualDownload) -> Option<PathBuf> {
         let want_name = req.file_name.as_deref();
         if req.md5.is_none() && want_name.is_none() {
@@ -229,16 +292,14 @@ impl Finder {
                 let path = entry.path();
                 match &req.md5 {
                     Some(expected) => {
-                        let is_archive = Path::new(&file_name)
-                            .extension()
-                            .is_some_and(|e| ARCHIVE_EXTENSIONS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()));
+                        let is_archive = is_archive_name(&file_name);
                         let candidate = size_matches.unwrap_or(name_matches || (thorough && is_archive));
                         if candidate && self.md5(&path).is_ok_and(|h| h.eq_ignore_ascii_case(expected)) {
                             return Some(path);
                         }
                     }
                     None => {
-                        if name_matches && size_matches.unwrap_or(true) {
+                        if name_matches && size_matches == Some(true) {
                             return Some(path);
                         }
                     }
@@ -248,30 +309,83 @@ impl Finder {
         None
     }
 
-    /// Check a file the user picked. Returns its md5, or why it is refused.
-    pub fn verify(&self, req: &ManualDownload, path: &Path) -> Result<String, String> {
-        let meta = fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("{} is not a file", path.display()));
+    /// A file in the searched folders that looks like this download but is not a
+    /// verified match: its name is the curator's archive name or carries the Nexus mod
+    /// id, or its size matches, but its md5 differs or there is none to compare.
+    pub fn find_unverified(&self, req: &ManualDownload) -> Option<Unverified> {
+        let want_name = req.file_name.as_deref();
+        let mod_id = req.nexus.as_ref().map(|n| n.mod_id);
+        for dir in &self.dirs {
+            let Ok(read) = fs::read_dir(dir) else { continue };
+            let mut names: Vec<_> = read.flatten().collect();
+            names.sort_by_key(|e| e.file_name());
+            for entry in names {
+                let Ok(meta) = entry.metadata() else { continue };
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                if !meta.is_file() || looks_incomplete(&file_name) {
+                    continue;
+                }
+                let name_matches = want_name.is_some_and(|w| w.eq_ignore_ascii_case(&file_name));
+                let id_matches = mod_id.is_some_and(|id| is_archive_name(&file_name) && has_nexus_mod_id(&file_name, id));
+                let size_matches = req.size.is_some_and(|s| s == meta.len()) && is_archive_name(&file_name);
+                if !(name_matches || id_matches || size_matches) {
+                    continue;
+                }
+                let path = entry.path();
+                match self.verify(req, &path) {
+                    Ok(_) if req.md5.is_some() || req.size.is_some() => continue, // `find` would have taken it
+                    Ok(_) => {
+                        return Some(Unverified {
+                            path,
+                            why: "the collection gives no md5 or size to check it against".into(),
+                        })
+                    }
+                    Err(r) if r.overridable => return Some(Unverified { path, why: r.why }),
+                    Err(_) => continue,
+                }
+            }
         }
-        let actual = self.md5(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        None
+    }
+
+    /// Check a file the user picked. Returns its md5, or why it is refused.
+    pub fn verify(&self, req: &ManualDownload, path: &Path) -> Result<String, Rejection> {
+        let unreadable = |why: String| Rejection { why, overridable: false };
+        let meta = fs::metadata(path).map_err(|e| unreadable(format!("cannot read {}: {e}", path.display())))?;
+        if !meta.is_file() {
+            return Err(unreadable(format!("{} is not a file", path.display())));
+        }
+        let actual = self.md5(path).map_err(|e| unreadable(format!("cannot read {}: {e}", path.display())))?;
+        let shown = path.file_name().unwrap_or_default().to_string_lossy();
         if let Some(expected) = &req.md5 {
             if !expected.eq_ignore_ascii_case(&actual) {
-                return Err(format!(
-                    "{} is not the file the collection was built with (md5 {actual}, expected {expected}). \
-                     Download the exact file from the link, not a newer or older release.",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ));
+                return Err(Rejection {
+                    why: format!(
+                        "{shown} is not the file the collection was built with (md5 {actual}, expected {expected}); \
+                         it may be a newer or older release."
+                    ),
+                    overridable: true,
+                });
             }
         } else if let Some(size) = req.size.filter(|s| *s != meta.len()) {
-            return Err(format!(
-                "{} is {} bytes; the collection's file is {size} bytes. Download the exact file from the link.",
-                path.file_name().unwrap_or_default().to_string_lossy(),
-                meta.len()
-            ));
+            return Err(Rejection {
+                why: format!(
+                    "{shown} is {} bytes; the collection's file is {size} bytes, so it may be a newer or older release.",
+                    meta.len()
+                ),
+                overridable: true,
+            });
         }
         Ok(actual)
     }
+}
+
+/// Why [`Finder::verify`] refused a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rejection {
+    pub why: String,
+    /// A readable file that is not a verified match: the user may use it anyway.
+    pub overridable: bool,
 }
 
 /// Where the archive goes in `downloads`: its own name, unless another archive already
@@ -300,34 +414,57 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Get one manual download into `downloads`: found without asking, or picked by the
-/// user, and verified either way. A skipped or unanswerable mod comes back with status
-/// [`DownloadStatus::Manual`].
+/// user, and verified either way unless the user chose to use an unverified file. A
+/// skipped manual mod comes back with status [`DownloadStatus::Manual`]; an unanswered
+/// one with [`DownloadStatus::Manual`], or [`DownloadStatus::Error`] for a Nexus file.
 pub fn obtain(m: &Mod, mut req: ManualDownload, downloads: &Path, game_name: &str, finder: &Finder, rep: &dyn Reporter) -> Result<DownloadEntry, Cancelled> {
     let mut entry = DownloadEntry::for_mod(m);
     entry.url = req.url.clone();
-    let mut offered = finder.find(&req);
+    if let Some(n) = &req.nexus {
+        entry.mod_id = Some(n.mod_id);
+        entry.file_id = Some(n.file_id);
+    }
+    let mut offered = finder.find(&req).map(|p| (p, None));
+    if offered.is_none() {
+        offered = previously_accepted(&req, finder);
+    }
+    if offered.is_none() {
+        req.unverified = finder.find_unverified(&req);
+    }
     tracing::info!(
         mod_name = %req.label(),
         url = ?req.url.as_deref().map(crate::logging::redact_url),
         file = ?req.file_name,
         md5 = ?req.md5,
         size = ?req.size,
+        nexus_error = ?req.nexus.as_ref().map(|n| n.error.as_str()),
         searched = ?finder.dirs(),
-        found = ?offered,
+        found = ?offered.as_ref().map(|(p, _)| p),
+        unverified = ?req.unverified,
         "manual download needed"
     );
     loop {
         if rep.cancelled() {
             return Err(Cancelled);
         }
-        let path = match offered.take() {
-            Some(p) => p,
+        let (path, accepted_why) = match offered.take() {
+            Some(found) => found,
             None => match rep.manual_download(&req, &|| finder.find(&req)) {
-                ManualAnswer::File(p) => p,
+                ManualAnswer::File(p) => (p, None),
+                ManualAnswer::UseAnyway(p) => {
+                    let why = req
+                        .unverified
+                        .as_ref()
+                        .filter(|u| u.path == p)
+                        .map(|u| u.why.clone())
+                        .unwrap_or_else(|| "used without verification".into());
+                    (p, Some(why))
+                }
                 ManualAnswer::Rescan => {
-                    offered = finder.find(&req);
+                    offered = finder.find(&req).map(|p| (p, None));
                     if offered.is_none() {
-                        req.problem = Some("The file is not in the searched folders yet.".into());
+                        req.unverified = finder.find_unverified(&req);
+                        req.problem = req.unverified.is_none().then(|| "The file is not in the searched folders yet.".into());
                     }
                     continue;
                 }
@@ -335,17 +472,29 @@ pub fn obtain(m: &Mod, mut req: ManualDownload, downloads: &Path, game_name: &st
                     tracing::warn!(mod_name = %req.label(), "manual download skipped by the user");
                     entry.status = DownloadStatus::Manual;
                     entry.user_skipped = true;
-                    entry.error = Some(format!("manual download skipped; get it from {}", req.source_hint()));
+                    entry.error = Some(match &req.nexus {
+                        Some(n) => format!("{}; skipped when asked to download it from {}", n.error, req.source_hint()),
+                        None => format!("manual download skipped; get it from {}", req.source_hint()),
+                    });
                     return Ok(entry);
                 }
                 ManualAnswer::NotAsked => {
                     tracing::warn!(mod_name = %req.label(), "manual download not found and nobody could be asked");
-                    entry.status = DownloadStatus::Manual;
-                    entry.error = Some(format!(
-                        "manual download not provided; get it from {} and put it in {} (or pass --manual-dir), then run again",
+                    let hint = format!(
+                        "get it from {} and put it in {} (or pass --manual-dir), then run again",
                         req.source_hint(),
                         downloads.display()
-                    ));
+                    );
+                    match &req.nexus {
+                        Some(n) => {
+                            entry.status = DownloadStatus::Error;
+                            entry.error = Some(format!("{}; {hint}", n.error));
+                        }
+                        None => {
+                            entry.status = DownloadStatus::Manual;
+                            entry.error = Some(format!("manual download not provided; {hint}"));
+                        }
+                    }
                     return Ok(entry);
                 }
                 ManualAnswer::Cancel => {
@@ -354,15 +503,35 @@ pub fn obtain(m: &Mod, mut req: ManualDownload, downloads: &Path, game_name: &st
                 }
             },
         };
-        let md5 = match finder.verify(&req, &path) {
+        let checked = match &accepted_why {
+            Some(_) => finder.md5(&path).map_err(|e| Rejection {
+                why: format!("cannot read {}: {e}", path.display()),
+                overridable: false,
+            }),
+            None => finder.verify(&req, &path),
+        };
+        let md5 = match checked {
             Ok(h) => h,
-            Err(why) => {
-                tracing::warn!(mod_name = %req.label(), path = %path.display(), "manual download rejected: {why}");
-                req.problem = Some(why);
+            Err(r) => {
+                tracing::warn!(mod_name = %req.label(), path = %path.display(), "manual download rejected: {}", r.why);
+                if r.overridable {
+                    req.problem = None;
+                    req.unverified = Some(Unverified { path, why: r.why });
+                } else {
+                    req.problem = Some(r.why);
+                }
                 continue;
             }
         };
-        rep.log(&format!("{}: using {}", req.label(), path.display()));
+        let unverified =
+            accepted_why.or_else(|| (req.md5.is_none() && req.size.is_none()).then(|| "the collection gives no md5 or size to check it against".to_string()));
+        match &unverified {
+            Some(why) => {
+                tracing::warn!(mod_name = %req.label(), path = %path.display(), md5 = %md5, "using a file that could not be verified: {why}");
+                rep.warn(&format!("{}: using {} without verification ({why})", req.label(), path.display()));
+            }
+            None => rep.log(&format!("{}: using {}", req.label(), path.display())),
+        }
         let dest = destination(downloads, &path, &md5, finder);
         let already = same_file(&dest, &path);
         if !already {
@@ -374,25 +543,38 @@ pub fn obtain(m: &Mod, mut req: ManualDownload, downloads: &Path, game_name: &st
         }
         entry.status = if already { DownloadStatus::Skipped } else { DownloadStatus::Ok };
         entry.md5 = Some(md5);
+        entry.unverified = unverified;
         entry.file_name = dest.file_name().map(|n| n.to_string_lossy().into_owned());
         entry.path = Some(dest.to_string_lossy().into_owned());
         entry.size = fs::metadata(&dest).ok().map(|m| m.len());
+        let (meta_game, mod_id, file_id, direct_url, repository) = match &req.nexus {
+            Some(n) => (n.meta_game.as_str(), n.mod_id, n.file_id, None, "Nexus"),
+            None => (game_name, 0, 0, req.url.as_deref(), ""),
+        };
         let _ = write_meta(
             &meta_path(&dest),
             &MetaFields {
-                game_name,
-                mod_id: 0,
-                file_id: 0,
+                game_name: meta_game,
+                mod_id,
+                file_id,
                 name: &m.name,
                 mod_name: &m.name,
                 version: &m.version,
                 file_category: "",
-                direct_url: req.url.as_deref(),
-                repository: "",
+                direct_url,
+                repository,
             },
         );
         return Ok(entry);
     }
+}
+
+/// The file the user accepted without verification on an earlier run, if it is still
+/// there and unchanged.
+fn previously_accepted(req: &ManualDownload, finder: &Finder) -> Option<(PathBuf, Option<String>)> {
+    let (path, md5) = req.accepted.as_ref()?;
+    let same = finder.md5(path).is_ok_and(|h| h.eq_ignore_ascii_case(md5));
+    same.then(|| (path.clone(), Some("accepted without verification on an earlier run".to_string())))
 }
 
 #[cfg(test)]
@@ -490,7 +672,9 @@ mod tests {
         assert_eq!(e.status, DownloadStatus::Ok);
         let asked = rep.asked.lock();
         assert_eq!(asked.len(), 2);
-        assert!(asked[1].problem.as_deref().unwrap_or("").contains("not the file"));
+        let refused = asked[1].unverified.as_ref().expect("the wrong file is offered for use anyway");
+        assert!(refused.why.contains("not the file"));
+        assert!(e.unverified.is_none());
     }
 
     #[test]
@@ -520,6 +704,123 @@ mod tests {
         assert_eq!(e.status, DownloadStatus::Ok);
         assert_ne!(e.file_name.as_deref(), Some("Mod.7z"));
         assert_eq!(fs::read(downloads.join("Mod.7z")).unwrap(), b"another mod");
+    }
+
+    fn bethini() -> (Mod, NexusFile) {
+        let m = manual_mod(serde_json::json!({
+            "name": "Bethini Pie",
+            "version": "4.0",
+            "domainName": "site",
+            "source": {
+                "type": "nexus",
+                "modId": 631,
+                "fileId": 6848,
+                "md5": "0123456789abcdef0123456789abcdef",
+                "logicalFilename": "Bethini Pie"
+            }
+        }));
+        let n = NexusFile {
+            domain: "site".into(),
+            mod_id: 631,
+            file_id: 6848,
+            meta_game: "site".into(),
+            error: "file info failed: Nexus API: HTTP 404 Not Found from ...: No Mod Found: 631".into(),
+        };
+        (m, n)
+    }
+
+    #[test]
+    fn a_nexus_file_found_by_its_mod_id_but_not_verified_is_offered_and_can_be_used_anyway() {
+        let (_tmp, downloads, inbox, _) = setup(b"x");
+        let (m, nexus) = bethini();
+        let newer = inbox.join("Bethini Pie-631-4-17-1735000000.7z");
+        fs::write(&newer, b"a newer release").unwrap();
+        let finder = Finder::with_dirs([downloads.clone(), inbox]);
+        let req = ManualDownload::for_nexus_failure(&m, nexus, 1, 1, finder.dirs().to_vec());
+        assert_eq!(req.url.as_deref(), Some("https://www.nexusmods.com/site/mods/631?tab=files&file_id=6848"));
+        let newer = std::path::absolute(newer).unwrap();
+        let rep = Scripted::new(vec![ManualAnswer::UseAnyway(newer.clone())]);
+        let e = obtain(&m, req, &downloads, "SkyrimSE", &finder, &rep).unwrap();
+
+        let asked = rep.asked.lock();
+        let offered = asked[0].unverified.as_ref().expect("the near match is offered");
+        assert_eq!(offered.path, newer);
+        assert!(offered.why.contains("not the file the collection was built with"));
+        assert_eq!(e.status, DownloadStatus::Ok);
+        assert!(e.unverified.is_some());
+        assert_eq!((e.mod_id, e.file_id), (Some(631), Some(6848)));
+        let meta = crate::wabbajack::read_meta(&downloads.join("Bethini Pie-631-4-17-1735000000.7z.meta"));
+        assert_eq!(meta.get("gameName").map(String::as_str), Some("site"));
+        assert_eq!(meta.get("modID").map(String::as_str), Some("631"));
+        assert_eq!(meta.get("fileID").map(String::as_str), Some("6848"));
+    }
+
+    #[test]
+    fn an_exact_nexus_file_in_the_downloads_folder_is_used_without_asking() {
+        let (_tmp, downloads, _inbox, _) = setup(b"x");
+        let (mut m, nexus) = bethini();
+        m.source.md5 = Some(hex::encode(<md5::Md5 as md5::Digest>::digest(b"bethini")));
+        m.source.file_size = Some(7);
+        fs::write(downloads.join("Bethini Pie-631-4-0.7z"), b"bethini").unwrap();
+        let finder = Finder::with_dirs([downloads.clone()]);
+        let req = ManualDownload::for_nexus_failure(&m, nexus, 1, 1, finder.dirs().to_vec());
+        let rep = Scripted::new(vec![]);
+        let e = obtain(&m, req, &downloads, "SkyrimSE", &finder, &rep).unwrap();
+        assert!(rep.asked.lock().is_empty());
+        assert!(e.status.is_present());
+        assert!(e.unverified.is_none());
+    }
+
+    #[test]
+    fn a_nexus_file_nobody_was_asked_about_stays_an_error_with_a_way_out() {
+        let (_tmp, downloads, _inbox, _) = setup(b"x");
+        let (m, nexus) = bethini();
+        let finder = Finder::with_dirs([downloads.clone()]);
+        let req = ManualDownload::for_nexus_failure(&m, nexus.clone(), 1, 1, finder.dirs().to_vec());
+        let e = obtain(&m, req.clone(), &downloads, "SkyrimSE", &finder, &NullReporter).unwrap();
+        assert_eq!(e.status, DownloadStatus::Error);
+        let err = e.error.unwrap();
+        assert!(err.contains("No Mod Found") && err.contains("nexusmods.com/site/mods/631"));
+        let skipped = obtain(&m, req, &downloads, "SkyrimSE", &finder, &Scripted::new(vec![ManualAnswer::Skip])).unwrap();
+        assert_eq!(skipped.status, DownloadStatus::Manual);
+        assert!(skipped.user_skipped);
+    }
+
+    #[test]
+    fn a_name_match_without_md5_or_size_is_not_taken_silently() {
+        let (_tmp, downloads, inbox, _) = setup(b"x");
+        fs::write(inbox.join("Thing.7z"), b"x").unwrap();
+        let m = manual_mod(serde_json::json!({"name": "Thing", "source": {"type": "browse", "logicalFilename": "Thing.7z"}}));
+        let finder = Finder::with_dirs([inbox.clone()]);
+        let req = ManualDownload::for_mod(&m, 1, 1, finder.dirs().to_vec());
+        assert_eq!(finder.find(&req), None);
+        let found = finder.find_unverified(&req).unwrap();
+        assert!(found.why.contains("no md5"));
+        let rep = Scripted::new(vec![ManualAnswer::Skip]);
+        let e = obtain(&m, req, &downloads, "SkyrimSE", &finder, &rep).unwrap();
+        assert!(e.user_skipped);
+        assert!(rep.asked.lock()[0].unverified.is_some());
+    }
+
+    #[test]
+    fn a_file_accepted_on_an_earlier_run_is_used_again_without_asking() {
+        let (_tmp, downloads, _inbox, _) = setup(b"x");
+        let (m, nexus) = bethini();
+        let kept = downloads.join("Bethini Pie-631-4-17.7z");
+        fs::write(&kept, b"a newer release").unwrap();
+        let finder = Finder::with_dirs([downloads.clone()]);
+        let mut req = ManualDownload::for_nexus_failure(&m, nexus, 1, 1, finder.dirs().to_vec());
+        req.accepted = Some((kept.clone(), md5_file(&kept).unwrap()));
+        let rep = Scripted::new(vec![]);
+        let e = obtain(&m, req.clone(), &downloads, "SkyrimSE", &finder, &rep).unwrap();
+        assert!(rep.asked.lock().is_empty());
+        assert_eq!(e.status, DownloadStatus::Skipped);
+        assert!(e.unverified.is_some());
+        // Changed since: asked again.
+        fs::write(&kept, b"something else again").unwrap();
+        let rep = Scripted::new(vec![ManualAnswer::Skip]);
+        obtain(&m, req, &downloads, "SkyrimSE", &finder, &rep).unwrap();
+        assert_eq!(rep.asked.lock().len(), 1);
     }
 
     #[test]
