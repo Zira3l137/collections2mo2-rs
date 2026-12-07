@@ -7,14 +7,16 @@
 //! The same object carries the cancel flag the engine polls between units of work.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::futures::channel::oneshot;
 use parking_lot::Mutex;
 
+use c2mo2_core::manual_downloads::{ManualAnswer, ManualDownload};
 use c2mo2_core::optional_mods::OptionalMod;
 use c2mo2_core::reporter::{Bytes, Reporter};
 
@@ -50,12 +52,31 @@ impl OptionalPrompt {
     }
 }
 
+/// How often a waiting manual-download prompt looks for the file by itself.
+const MANUAL_PROBE_EVERY: Duration = Duration::from_millis(1500);
+
+/// A mod the engine is waiting for the user to download by hand.
+pub struct ManualPrompt {
+    pub request: ManualDownload,
+    reply: SyncSender<ManualAnswer>,
+}
+
+impl ManualPrompt {
+    pub fn answer(self, answer: ManualAnswer) {
+        let _ = self.reply.send(answer);
+    }
+}
+
 #[derive(Default)]
 pub struct GuiReporter {
     queue: Mutex<Vec<Event>>,
     pending: Mutex<Option<Event>>,
     cancel: AtomicBool,
     optional_prompt: Mutex<Option<OptionalPrompt>>,
+    manual_prompt: Mutex<Option<ManualPrompt>>,
+    /// Whether the engine is still waiting on a manual-download answer; it stops
+    /// waiting by itself when it finds the file.
+    manual_waiting: AtomicBool,
 }
 
 impl GuiReporter {
@@ -69,6 +90,15 @@ impl GuiReporter {
 
     pub fn take_optional_prompt(&self) -> Option<OptionalPrompt> {
         self.optional_prompt.lock().take()
+    }
+
+    pub fn take_manual_prompt(&self) -> Option<ManualPrompt> {
+        self.manual_prompt.lock().take()
+    }
+
+    /// Whether the engine still waits on the manual-download prompt it handed out last.
+    pub fn manual_waiting(&self) -> bool {
+        self.manual_waiting.load(Ordering::Relaxed)
     }
 
     fn flush_pending(&self, queue: &mut Vec<Event>) {
@@ -141,6 +171,36 @@ impl Reporter for GuiReporter {
         None
     }
 
+    fn manual_download(&self, request: &ManualDownload, probe: &dyn Fn() -> Option<PathBuf>) -> ManualAnswer {
+        let (reply, answer) = mpsc::sync_channel(1);
+        *self.manual_prompt.lock() = Some(ManualPrompt {
+            request: request.clone(),
+            reply,
+        });
+        self.manual_waiting.store(true, Ordering::Relaxed);
+        let mut next_probe = Instant::now() + MANUAL_PROBE_EVERY;
+        let result = loop {
+            if self.cancelled() {
+                break ManualAnswer::Cancel;
+            }
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(a) => break a,
+                Err(RecvTimeoutError::Disconnected) => break ManualAnswer::Cancel,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if Instant::now() >= next_probe {
+                if let Some(found) = probe() {
+                    break ManualAnswer::File(found);
+                }
+                next_probe = Instant::now() + MANUAL_PROBE_EVERY;
+            }
+        };
+        // A prompt the window has not picked up yet is stale now.
+        self.manual_prompt.lock().take();
+        self.manual_waiting.store(false, Ordering::Relaxed);
+        result
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -161,6 +221,36 @@ pub fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> im
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manual_prompt_answers_itself_when_the_file_turns_up() {
+        let r = GuiReporter::new();
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let found = PathBuf::from("Downloads/ModernStaggerLock.7z");
+        let probe = || (probes.fetch_add(1, Ordering::Relaxed) >= 1).then(|| found.clone());
+        let answer = r.manual_download(&ManualDownload::default(), &probe);
+        assert_eq!(answer, ManualAnswer::File(found.clone()));
+        assert!(!r.manual_waiting());
+        assert!(r.take_manual_prompt().is_none(), "a settled prompt is withdrawn");
+    }
+
+    #[test]
+    fn a_manual_prompt_carries_the_window_answer() {
+        let r = GuiReporter::new();
+        let engine = {
+            let r = r.clone();
+            std::thread::spawn(move || r.manual_download(&ManualDownload::default(), &|| None))
+        };
+        let prompt = loop {
+            if let Some(p) = r.take_manual_prompt() {
+                break p;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(r.manual_waiting());
+        prompt.answer(ManualAnswer::Skip);
+        assert_eq!(engine.join().unwrap(), ManualAnswer::Skip);
+    }
 
     #[test]
     fn progress_is_coalesced_and_ordered() {

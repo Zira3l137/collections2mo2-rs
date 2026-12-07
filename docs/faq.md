@@ -282,6 +282,31 @@ means something about the mod list changed underneath the curator. Pass
 instead. An MD5 mismatch (the file exists but isn't the one the collection expects)
 still stops the run either way; that's a different, more serious kind of problem.
 
+## The collection has a mod from outside Nexus Mods
+
+Some collections link to a file on another site instead of Nexus Mods - for example
+"Modern Vanilla Combat (MVC) for GTS" gets *Modern Stagger Lock AE* from a GitHub
+release page. Nothing can download those for you, so `c2mo2` asks:
+
+- **Before the build**, the GUI's Review page lists them under *Manual downloads*.
+- **At the start of the download step**, before the long Nexus downloads, the GUI shows
+  *Download a mod by hand* for each one: **Open download page** opens the curator's link,
+  and as soon as the file lands in your Downloads folder (or the instance's `downloads`
+  folder) it is picked up by itself. **Choose file...** takes a file from anywhere else,
+  **Skip this mod** goes on without it. On the command line the same prompt asks for a
+  path (Enter looks again, `s` skips, `q` cancels); pass `--manual-dir <folder>` to point
+  at a folder you already downloaded into.
+- The file must be **the exact file the collection was built with**: when the manifest
+  records an md5 (or a size), anything else is refused with the reason, so a newer or
+  older release cannot slip in. The accepted file is linked into the downloads folder
+  and installed at the curator's place in the load order like any other mod.
+
+A mod you skip is listed at the end and on the Manage page, with a **Try again** button
+that runs the layer again at its installed revision (`c2mo2 add <url> --instance ...
+--revision <n>` does the same). Without a terminal nobody can be asked, so a missing
+manual download stops the run unless you pass `--allow-missing` or `--skip-errors`; a
+mod you chose to skip at the prompt never needs a flag.
+
 ## A mod in the collection can't be downloaded or installed - can I build the rest?
 
 Yes. Pass `--skip-errors` to `create`, `add`, or `update` (the wizard's Review page has

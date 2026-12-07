@@ -667,6 +667,7 @@ pub fn downloads_are_current(lp: &LayerPaths, manifest_path: &Path, mod_count: u
             let st = e.get("source_type").and_then(Value::as_str).unwrap_or("");
             return !SUPPORTED_SOURCE_TYPES.contains(&st);
         }
+        // A manual download still missing: run again, which looks for it and asks.
         if status != "ok" && status != "skipped" {
             return false;
         }
@@ -762,19 +763,56 @@ fn name_of(e: &Value, keys: &[&str]) -> String {
 }
 
 /// `(unavailable, mismatched)` from a downloads.json.
-pub fn download_failures(downloads_json: &Path) -> (Vec<(String, String)>, Vec<String>) {
+/// Archives a download run ended without, by kind.
+#[derive(Debug, Default)]
+pub struct DownloadFailures {
+    /// `(name, reason)`: could not be fetched (deleted on Nexus, network), or a manual
+    /// download nobody could be asked for.
+    pub unavailable: Vec<(String, String)>,
+    pub mismatched: Vec<String>,
+    /// `(name, reason)`: manual downloads the user chose to skip when asked.
+    pub declined: Vec<(String, String)>,
+}
+
+impl DownloadFailures {
+    pub fn count(&self) -> usize {
+        self.unavailable.len() + self.mismatched.len() + self.declined.len()
+    }
+
+    /// Whether the run may go on without these archives. A deleted file can never be
+    /// downloaded, so `--allow-missing` goes on without it; an md5 mismatch needs
+    /// `--skip-errors`; a manual download the user skipped was their own choice. A failed
+    /// run with nothing recognisable to blame never goes on.
+    pub fn allowed(&self, allow_missing: bool, skip_errors: bool) -> bool {
+        self.count() > 0 && (self.unavailable.is_empty() || allow_missing || skip_errors) && (self.mismatched.is_empty() || skip_errors)
+    }
+
+    /// Every failure as `(name, reason)`.
+    pub fn all(&self) -> Vec<(String, String)> {
+        let mut out = self.unavailable.clone();
+        out.extend(self.mismatched.iter().map(|n| (n.clone(), MD5_MISMATCH_REASON.to_string())));
+        out.extend(self.declined.iter().cloned());
+        out
+    }
+}
+
+pub fn download_failures(downloads_json: &Path) -> DownloadFailures {
     let data = read_json_obj(downloads_json).unwrap_or_default();
-    let mut unavailable = Vec::new();
-    let mut mismatched = Vec::new();
+    let mut f = DownloadFailures::default();
     for e in entries_of(&data) {
         let name = name_of(e, &["name", "file_name", "tag"]);
+        let reason = |fallback: &str| e.get("error").and_then(Value::as_str).unwrap_or(fallback).to_string();
         match e.get("status").and_then(Value::as_str) {
-            Some("error") => unavailable.push((name, e.get("error").and_then(Value::as_str).unwrap_or("download failed").to_string())),
-            Some("md5_mismatch") => mismatched.push(name),
+            Some("error") => f.unavailable.push((name, reason("download failed"))),
+            Some("md5_mismatch") => f.mismatched.push(name),
+            Some("manual") if e.get("user_skipped").and_then(Value::as_bool).unwrap_or(false) => {
+                f.declined.push((name, reason("manual download skipped")));
+            }
+            Some("manual") => f.unavailable.push((name, reason("manual download not provided"))),
             _ => {}
         }
     }
-    (unavailable, mismatched)
+    f
 }
 
 /// `(mod name, error)` for archives inspect could not list.
@@ -843,6 +881,8 @@ pub struct LayerOptions {
     pub allow_missing: bool,
     pub skip_errors: bool,
     pub optional: OptionalPolicy,
+    /// Also look here for files the user downloaded by hand (`--manual-dir`).
+    pub manual_dir: Option<PathBuf>,
 }
 
 impl LayerOptions {
@@ -856,6 +896,7 @@ impl LayerOptions {
             allow_missing: false,
             skip_errors: false,
             optional: OptionalPolicy::Ask,
+            manual_dir: None,
         }
     }
 }
@@ -905,7 +946,12 @@ pub struct LayerContext {
 /// Returns `None` when a stage failed, with the detail in `run`.
 pub fn add_layer(paths: &Paths, opts: &LayerOptions, led: &mut Ledger, client: &NexusClient, game_path: &Path, run: &mut Run) -> Option<LayerContext> {
     let rep = run.reporter;
-    let is_base = led.data.layers.is_empty();
+    // The first layer, or a re-run of it.
+    let is_base = match (led.data.layers.first(), CollectionRef::parse(&opts.url)) {
+        (None, _) => true,
+        (Some(first), Ok(cref)) => first.slug == cref.slug,
+        (Some(_), Err(_)) => false,
+    };
 
     // -- fetch
     rep.stage("fetch", None);
@@ -1034,6 +1080,7 @@ pub fn add_layer(paths: &Paths, opts: &LayerOptions, led: &mut Ledger, client: &
             selected_optional: Some(&selected),
             json_path: Some(&json_path),
             only_tags: None,
+            manual_dir: opts.manual_dir.as_deref(),
         };
         match run_download(client, &dopts, rep) {
             Err(e) => {
@@ -1042,28 +1089,32 @@ pub fn add_layer(paths: &Paths, opts: &LayerOptions, led: &mut Ledger, client: &
             }
             Ok((_, true)) => run.record("download", StageStatus::Ok, ""),
             Ok((_, false)) => {
-                let (unavailable, mismatched) = download_failures(&json_path);
+                let failures = download_failures(&json_path);
                 let skip = opts.skip_errors;
-                let allow = skip || opts.allow_missing;
-                // A deleted file can never be downloaded, so --allow-missing goes on
-                // without it; an md5 mismatch needs --skip-errors.
-                if !allow || (!mismatched.is_empty() && !skip) || (unavailable.is_empty() && mismatched.is_empty()) {
-                    run.record("download", StageStatus::Failed, "one or more archives failed or mismatched");
+                if !failures.allowed(opts.allow_missing, skip) {
+                    for (name, reason) in failures.unavailable.iter().filter(|(_, r)| r.starts_with("manual download")) {
+                        rep.warn(&format!("{name}: {reason}"));
+                    }
+                    run.record(
+                        "download",
+                        StageStatus::Failed,
+                        "one or more archives failed, mismatched or need a manual download",
+                    );
                     return None;
                 }
-                for (name, error) in &unavailable {
-                    run.skip(name, "download", error);
+                for (name, reason) in failures.all() {
+                    run.skip(&name, "download", &reason);
                 }
-                for name in &mismatched {
-                    run.skip(name, "download", MD5_MISMATCH_REASON);
-                }
-                report_skipped(run, "download", if skip { "--skip-errors" } else { "--allow-missing" });
-                run.record(
-                    "download",
-                    StageStatus::Warned,
-                    format!("{} archive(s) skipped", unavailable.len() + mismatched.len()),
-                );
-                missing = unavailable.into_iter().map(|(n, _)| n).chain(mismatched).collect();
+                let flag = if failures.unavailable.is_empty() && failures.mismatched.is_empty() {
+                    "skipped when asked"
+                } else if skip {
+                    "--skip-errors"
+                } else {
+                    "--allow-missing"
+                };
+                report_skipped(run, "download", flag);
+                run.record("download", StageStatus::Warned, format!("{} archive(s) skipped", failures.count()));
+                missing = failures.all().into_iter().map(|(n, _)| n).collect();
             }
         }
     }
@@ -1448,6 +1499,37 @@ pub fn install_tools_stage(paths: &Paths, tool_ids: &[String], run: &mut Run) ->
 mod tests {
     use super::*;
     use crate::reporter::{Bytes, NullReporter};
+
+    #[test]
+    fn a_manual_download_the_user_skipped_does_not_need_a_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let json = tmp.path().join("downloads.json");
+        crate::util::write_json(
+            &json,
+            &serde_json::json!({"entries": [
+                {"name": "A", "status": "manual", "user_skipped": true, "error": "manual download skipped; get it from x"},
+                {"name": "B", "status": "ok"}
+            ]}),
+        )
+        .unwrap();
+        let f = download_failures(&json);
+        assert_eq!(f.declined.len(), 1);
+        assert!(f.allowed(false, false));
+        crate::util::write_json(
+            &json,
+            &serde_json::json!({"entries": [
+                {"name": "A", "status": "manual", "user_skipped": true},
+                {"name": "C", "status": "md5_mismatch"}
+            ]}),
+        )
+        .unwrap();
+        let f = download_failures(&json);
+        assert!(!f.allowed(true, false));
+        assert!(f.allowed(true, true));
+        assert_eq!(f.all().len(), 2);
+        // Nothing recognisable to blame: never go on.
+        assert!(!DownloadFailures::default().allowed(true, true));
+    }
 
     struct Cancelled;
     impl Reporter for Cancelled {

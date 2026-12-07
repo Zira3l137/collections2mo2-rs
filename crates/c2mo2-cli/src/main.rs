@@ -122,6 +122,10 @@ struct LayerArgs {
     /// Optional mods for a new layer (ask interactively; otherwise skip)
     #[arg(long, value_enum, default_value = "ask")]
     optional: OptionalMods,
+    /// Also look in this folder for mods the collection links to on other sites (they
+    /// are always looked for in the downloads folder and your Downloads folder)
+    #[arg(long)]
+    manual_dir: Option<PathBuf>,
 }
 
 impl LayerArgs {
@@ -135,6 +139,7 @@ impl LayerArgs {
             allow_missing: self.allow_missing,
             skip_errors: self.skip_errors,
             optional: self.optional.into(),
+            manual_dir: self.manual_dir.clone(),
         }
     }
 }
@@ -191,6 +196,10 @@ enum Command {
         /// Skip mods marked optional
         #[arg(long)]
         no_optional: bool,
+        /// Also look in this folder for mods the collection links to on other sites (they
+        /// are always looked for in the downloads folder and your Downloads folder)
+        #[arg(long)]
+        manual_dir: Option<PathBuf>,
     },
     /// Inspect downloaded archives (layout, FOMOD, plugins)
     Inspect {
@@ -408,6 +417,10 @@ enum Command {
         /// Optional mods for the new revision (ask interactively; otherwise keep previous choices)
         #[arg(long, value_enum, default_value = "ask")]
         optional: OptionalMods,
+        /// Also look in this folder for mods the collection links to on other sites (they
+        /// are always looked for in the downloads folder and your Downloads folder)
+        #[arg(long)]
+        manual_dir: Option<PathBuf>,
     },
     /// What an instance is made of, and whether a newer revision is published
     Status {
@@ -660,6 +673,7 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
             limit,
             include_optional: _,
             no_optional,
+            manual_dir,
         } => {
             let Some(auth) = auth::default_api_key() else { return fail(NOT_SIGNED_IN, 2) };
             let out_dir = out.unwrap_or_else(|| {
@@ -675,6 +689,7 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
                 selected_optional: None,
                 json_path: None,
                 only_tags: None,
+                manual_dir: manual_dir.as_deref(),
             };
             match run_download(&NexusClient::new(Some(auth)), &opts, rep) {
                 Ok((_, true)) => 0,
@@ -886,6 +901,7 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
             purge_old,
             choices_overrides,
             optional,
+            manual_dir,
         } => {
             let to = match update::parse_to(to.as_deref()) {
                 Ok(t) => t,
@@ -903,6 +919,7 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
                 purge_old,
                 choices_overrides,
                 optional: optional.into(),
+                manual_dir,
                 confirm: Some(&ask),
                 ..UpdateOptions::new(instance)
             };

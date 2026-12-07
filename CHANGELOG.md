@@ -12,6 +12,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Save choices for retries and carry matching choices forward during revision updates.
 - Sign in to Nexus Mods with a personal API key. Paste it into the GUI or set
   `NEXUS_API_KEY` for the CLI.
+- Mods a collection links to outside Nexus Mods (`browse`/`manual` sources, such as a
+  GitHub release page) are no longer dropped silently. The Review page lists them, the
+  download step asks for each one before the Nexus downloads start, picks the file up
+  from your Downloads folder by itself, checks it against the collection's md5 and
+  installs it at the curator's place. `--manual-dir` points the CLI at a folder of
+  such files. A skipped one is listed at the end and on the Manage page, whose new
+  **Try again** button runs the layer again to add it.
+- Re-running the base collection with `add` keeps it the base layer.
 
 ## 0.1.0
 

@@ -194,6 +194,25 @@ gitignored. Never print `.env` contents or the API key.
   keeps the previous revision's copy on disk (noted in `install.json`) instead of losing
   the mod entirely; a brand-new mod that fails is simply absent.
 
+- A `source.type` of `browse` or `manual` is a file the curator links to on another site
+  (`source.url`, sometimes `source.instructions`). `downloader::run_download` splits these
+  off and hands them to `manual_downloads::obtain` one at a time, before the parallel
+  Nexus downloads, so the user is asked up front. `manual_downloads::Finder` looks in the
+  downloads folder, `--manual-dir` and the user's Downloads folder (top level only):
+  with an md5 it hashes only files whose size (or name) matches, except in `--manual-dir`
+  where any archive is a candidate; without one it needs the curator's file name. Hashes
+  are cached by path, size and mtime. Nothing found asks `Reporter::manual_download`,
+  whose answer is a file, a rescan, skip, cancel or `NotAsked` (no terminal/window); the
+  GUI's `GuiReporter` also probes every 1.5 s while the dialog is open and answers by
+  itself when the file appears. A picked file must match the md5 (or size), is linked or
+  copied into the downloads folder (renamed with the md5 if another archive has its
+  name) and gets a `.meta`. One nobody provided is `DownloadStatus::Manual`
+  (`user_skipped` when the user chose to skip); `create::download_failures` counts the
+  former as unavailable (needs `--allow-missing`/`--skip-errors`) and the latter as
+  `declined` (always allowed), and `downloads_are_current` treats either as not current,
+  so a re-run looks and asks again. `api::fetch_collection_summary` reads the revision's
+  `externalResources` so the GUI can list them before the build.
+
 - A `source.type == "bundle"` mod is one the curator packed into the collection archive
   itself: the manifest gives it a `fileExpression`, a `logicalFilename` and a `tag`, but
   no `modId`, no `fileId` and no `md5`. `fetch` already unpacks the whole archive, so

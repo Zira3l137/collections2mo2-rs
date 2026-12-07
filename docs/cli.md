@@ -50,6 +50,7 @@ c2mo2 create <url> --out OUT --game-path GAME_PATH [options]
 | `--optional {ask,all,none}` | choose optional mods for this layer. Default `ask` prompts on a terminal and skips optionals otherwise. Resuming the same revision reuses the saved selection. |
 | `--stock-game` | copy the game into the instance and point MO2 at the copy (Wabbajack's "Stock Game" convention), so nothing ever patches the real install |
 | `--reuse-downloads REUSE_DOWNLOADS` | an existing download store to hardlink/copy archives + `.meta` from first |
+| `--manual-dir MANUAL_DIR` | also look in this folder for mods the collection links to outside Nexus Mods (`browse`/`manual` sources, e.g. a GitHub release page). They are always looked for in the downloads folder and your Downloads folder; on a terminal you are asked for any still missing. See [the FAQ](faq.md#the-collection-has-a-mod-from-outside-nexus-mods). |
 | `--downloads-dir DOWNLOADS_DIR` | keep archives in this folder instead of `<out>/downloads` (e.g. a separate drive); recorded in the instance ledger, so `add`, `update`, `remove`, `tools install`, `build` and `wabbajack` all read it back and take no flag of their own. Re-running `create` on an existing instance without this flag keeps the recorded folder; a different value switches it (with a warning) and re-fetches whatever the new folder is missing. Deleting the instance (GUI "Remove instance...") only removes the instance folder, so a `--downloads-dir` kept elsewhere survives and can be pointed at again with the same flag on a fresh `create` - archives already there are skipped by MD5 |
 | `--jobs JOBS` | parallel workers per stage (default: 4) |
 | `--resolution RESOLUTION` | profile display resolution: `auto`, `keep`, or `WxH` (default: `keep`) |
@@ -88,6 +89,7 @@ c2mo2 add <url> --instance INSTANCE [options]
 | `--allow-missing` | carry on when Nexus no longer serves a pinned file |
 | `--skip-errors` | carry on past any mod that cannot be downloaded, listed or installed (implies `--allow-missing`): the layer goes in without those mods, which are listed at the end and remembered in the ledger for `status` |
 | `--reuse-downloads REUSE_DOWNLOADS` | an existing download store to hardlink/copy archives + `.meta` from first |
+| `--manual-dir MANUAL_DIR` | also look in this folder for mods the collection links to outside Nexus Mods (`browse`/`manual` sources, e.g. a GitHub release page). They are always looked for in the downloads folder and your Downloads folder; on a terminal you are asked for any still missing. See [the FAQ](faq.md#the-collection-has-a-mod-from-outside-nexus-mods). |
 
 ### `c2mo2 remove`
 
@@ -126,6 +128,7 @@ c2mo2 update --instance INSTANCE [options]
 | `--jobs JOBS` | parallel workers per stage (default: 4) |
 | `--allow-missing` | carry on when Nexus no longer serves a file the new revision pins |
 | `--skip-errors` | carry on past any mod that cannot be downloaded, listed or installed (implies `--allow-missing`); the previous revision's copy is kept on disk for a mod whose new file failed, and every skipped mod is listed at the end and remembered in the ledger for `status` |
+| `--manual-dir MANUAL_DIR` | also look in this folder for mods the collection links to outside Nexus Mods (`browse`/`manual` sources, e.g. a GitHub release page). They are always looked for in the downloads folder and your Downloads folder; on a terminal you are asked for any still missing. See [the FAQ](faq.md#the-collection-has-a-mod-from-outside-nexus-mods). |
 | `--purge-old` | delete the old revision's manifest folder too (kept by default, for diffing and for going back) |
 | `--choices-overrides CHOICES_OVERRIDES` | JSON file of FOMOD choice overrides for fresh-mode FOMODs |
 
@@ -301,11 +304,14 @@ c2mo2 download <manifest> [options]
 | `--limit LIMIT` | only download the first N mods |
 | `--include-optional` | include optional mods (default) |
 | `--no-optional` | skip mods marked optional |
+| `--manual-dir MANUAL_DIR` | also look in this folder for mods the collection links to outside Nexus Mods |
 
 Verifies MD5s against the manifest and writes MO2 `.meta` sidecars. Mods the curator
 bundled into the collection itself need no download: their content is taken from the
 unpacked collection archive and packed into the downloads folder as
-`Bundled - <name>.zip` (a bundled file is copied as-is).
+`Bundled - <name>.zip` (a bundled file is copied as-is). Mods the curator links to on
+another site (`browse`/`manual` sources) are looked for first, one at a time, and asked
+for on a terminal; a missing one is recorded as `manual` and makes the command exit 1.
 
 ### `c2mo2 inspect`
 

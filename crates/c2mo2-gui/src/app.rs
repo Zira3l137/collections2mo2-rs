@@ -25,12 +25,13 @@ use c2mo2_core::create::{run_create, CreateOptions, LayerOptions};
 use c2mo2_core::game_version::VersionStatus;
 use c2mo2_core::layers::{run_add, run_remove, AddOptions, RemoveOptions};
 use c2mo2_core::ledger::{Ledger, SkippedMod};
+use c2mo2_core::manual_downloads::ManualAnswer;
 use c2mo2_core::profile;
 use c2mo2_core::update::{run_update, UpdateOptions};
 use c2mo2_core::wabbajack::{run_wabbajack, WabbajackOptions};
 use c2mo2_core::Reporter;
 
-use crate::bridge::{blocking, GuiReporter, OptionalPrompt};
+use crate::bridge::{blocking, GuiReporter, ManualPrompt, OptionalPrompt};
 use crate::progress::{Level, ProgressPanel};
 use crate::recents::{self, RecentInstance};
 use crate::style::{self, StepState};
@@ -237,6 +238,14 @@ pub enum Message {
     OptionalModToggled(usize, bool),
     SetAllOptionalMods(bool),
     ConfirmOptionalMods,
+    /// Manual-download prompt: open the curator's link, pick the file, look again, skip.
+    ManualOpenPage,
+    ManualPickFile,
+    ManualPicked(Option<PathBuf>),
+    ManualRescan,
+    ManualSkip,
+    /// Run a layer again at its installed revision, to pick up mods it went without.
+    RetryLayer(usize),
     LaunchMo2,
     OpenFolder,
     // manage
@@ -411,6 +420,7 @@ pub struct App {
     /// The reporter of the running `create` or Manage action, if any.
     job: Option<Arc<GuiReporter>>,
     optional_prompt: Option<OptionalPrompt>,
+    manual_prompt: Option<ManualPrompt>,
     theme: Theme,
     logo: image::Handle,
 }
@@ -461,6 +471,7 @@ impl App {
             tool_groups,
             job: None,
             optional_prompt: None,
+            manual_prompt: None,
             theme: style::theme(),
             logo: image::Handle::from_bytes(crate::ICON),
         };
@@ -601,6 +612,12 @@ impl App {
         if !job.cancelled() {
             if let Some(prompt) = job.take_optional_prompt() {
                 self.optional_prompt = Some(prompt);
+            }
+            if let Some(prompt) = job.take_manual_prompt() {
+                self.manual_prompt = Some(prompt);
+            } else if self.manual_prompt.is_some() && !job.manual_waiting() {
+                // The engine found the file by itself.
+                self.manual_prompt = None;
             }
         }
         let events = job.drain();
@@ -884,6 +901,7 @@ impl App {
                 let cancelled = self.job.as_ref().is_some_and(|j| j.cancelled());
                 self.job = None;
                 self.optional_prompt = None;
+                self.manual_prompt = None;
                 let w = &mut self.w;
                 w.panel.finish();
                 if code == 0 {
@@ -931,8 +949,47 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ManualOpenPage => {
+                let url = self.manual_prompt.as_ref().and_then(|p| p.request.url.clone());
+                match url {
+                    Some(url) if open::that_detached(&url).is_err() => {
+                        inform("Open the download page", format!("Could not open a browser. Open this link yourself:\n\n{url}"))
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::ManualPickFile => {
+                let mut dialog = AsyncFileDialog::new()
+                    .set_title("Choose the downloaded file")
+                    .add_filter("Mod archives", &["7z", "zip", "rar", "fomod"])
+                    .add_filter("All files", &["*"]);
+                if let Some(dir) = dirs::download_dir().or_else(dirs::home_dir) {
+                    dialog = dialog.set_directory(dir);
+                }
+                Task::perform(dialog.pick_file(), |h| Message::ManualPicked(h.map(|h| h.path().to_path_buf())))
+            }
+            Message::ManualPicked(path) => {
+                // The prompt may have closed meanwhile (the file was found without help).
+                if let (Some(path), Some(prompt)) = (path, self.manual_prompt.take()) {
+                    prompt.answer(ManualAnswer::File(path));
+                }
+                Task::none()
+            }
+            Message::ManualRescan => {
+                if let Some(prompt) = self.manual_prompt.take() {
+                    prompt.answer(ManualAnswer::Rescan);
+                }
+                Task::none()
+            }
+            Message::ManualSkip => {
+                if let Some(prompt) = self.manual_prompt.take() {
+                    prompt.answer(ManualAnswer::Skip);
+                }
+                Task::none()
+            }
             Message::CancelOperation => {
                 self.optional_prompt = None;
+                self.manual_prompt = None;
                 if let Some(job) = &self.job {
                     job.cancel();
                     let panel = if self.m.action.is_some() { &mut self.m.panel } else { &mut self.w.panel };
@@ -1004,6 +1061,33 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            Message::RetryLayer(i) => {
+                let Some(inst) = self.m.instance.clone() else { return Task::none() };
+                let Some(s) = &self.m.summary else { return Task::none() };
+                let Some(l) = s.layers.get(i) else { return Task::none() };
+                let url = format!("https://www.nexusmods.com/games/{}/collections/{}", s.game_domain, l.slug);
+                let revision = l.revision;
+                self.run_action(Action::Add, move |rep| {
+                    let layer = LayerOptions {
+                        revision: Some(revision),
+                        ..LayerOptions::new(url)
+                    };
+                    let code = run_add(
+                        &AddOptions {
+                            layer,
+                            instance: inst,
+                            game_path: None,
+                        },
+                        rep,
+                    )
+                    .code;
+                    if code == 0 {
+                        Ok(())
+                    } else {
+                        Err("the layer did not finish, see the log above".into())
+                    }
+                })
             }
             Message::SelectLayer(i) => {
                 self.m.selected = Some(i);
@@ -1205,6 +1289,7 @@ impl App {
                 let cancelled = self.job.as_ref().is_some_and(|j| j.cancelled());
                 self.job = None;
                 self.optional_prompt = None;
+                self.manual_prompt = None;
                 self.m.action = None;
                 self.m.panel.finish();
                 self.m.panel.set_complete(result.is_ok());
@@ -1294,6 +1379,7 @@ impl App {
                 allow_missing: false,
                 skip_errors: w.skip_errors,
                 optional: Default::default(),
+                manual_dir: None,
             },
             out,
             game_path,
@@ -1323,6 +1409,16 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        if let Some(prompt) = &self.manual_prompt {
+            return column![
+                self.view_header(),
+                container(container(self.view_manual_download(prompt)).max_width(CONTENT_WIDTH).width(Fill).height(Fill))
+                    .center_x(Fill)
+                    .height(Fill)
+                    .padding([20, 24]),
+            ]
+            .into();
+        }
         if let Some(prompt) = &self.optional_prompt {
             return column![
                 self.view_header(),
@@ -1495,6 +1591,76 @@ impl App {
             .spacing(8),
         ]
         .spacing(14)
+        .height(Fill)
+        .into()
+    }
+
+    fn view_manual_download<'a>(&'a self, prompt: &'a ManualPrompt) -> Element<'a, Message> {
+        let r = &prompt.request;
+        let mut steps = column![
+            text("Download it in your browser. c2mo2 looks for it in the folders below and carries on by itself once it is there.").size(14),
+            row![
+                primary("Open download page").on_press_maybe(r.url.as_ref().map(|_| Message::ManualOpenPage)),
+                text(r.source_hint()).size(13).style(style::accent).width(Fill),
+            ]
+            .spacing(12)
+            .align_y(Center),
+        ]
+        .spacing(12);
+        if !r.instructions.is_empty() {
+            steps = steps.push(notice(format!("Curator's note: {}", r.instructions), style::ACCENT));
+        }
+        let mut file = Column::new().spacing(6);
+        if let Some(name) = &r.file_name {
+            file = file.push(row![text("File").size(13).style(style::muted).width(90), text(name.as_str()).size(13)]);
+        }
+        if let Some(size) = r.size {
+            file = file.push(row![
+                text("Size").size(13).style(style::muted).width(90),
+                text(api::format_bytes(size)).size(13)
+            ]);
+        }
+        if let Some(md5) = &r.md5 {
+            file = file.push(row![text("MD5").size(13).style(style::muted).width(90), text(md5.as_str()).size(13)]);
+        }
+        let watched: Vec<String> = r.searched.iter().map(|d| d.display().to_string()).collect();
+        file = file.push(row![text("Watching").size(13).style(style::muted).width(90), text(watched.join("\n")).size(13)]);
+        let mut col = column![
+            column![
+                text("Download a mod by hand").size(26).font(style::BOLD),
+                text(format!(
+                    "{} of {} -- {} is not hosted on Nexus Mods, so it cannot be downloaded for you.",
+                    r.position,
+                    r.count,
+                    r.label()
+                ))
+                .size(14)
+                .style(style::muted),
+            ]
+            .spacing(4),
+            card(steps),
+            section("The file the collection expects", file),
+        ]
+        .spacing(16);
+        if let Some(problem) = &r.problem {
+            col = col.push(notice(problem.clone(), style::DANGER));
+        }
+        column![
+            scroll(col),
+            row![
+                ghost("Cancel installation").on_press(Message::CancelOperation),
+                space().width(Fill),
+                secondary("Skip this mod").on_press(Message::ManualSkip),
+                secondary("Look again").on_press(Message::ManualRescan),
+                primary("Choose file...").on_press(Message::ManualPickFile),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            hint(
+                "Skipping leaves the mod out and the collection may not work as its curator intended. You can run the layer again from Manage later to add it."
+            ),
+        ]
+        .spacing(12)
         .height(Fill)
         .into()
     }
@@ -1908,20 +2074,35 @@ impl App {
             }
             grid = grid.push(row![text(k).size(13).style(style::muted).width(200), text(v).size(14)].spacing(12));
         }
-        scroll(
-            column![
-                page_title("Ready to build", "Check the plan, then start. Every stage is resumable if it stops part way."),
-                card(grid),
-                card(
-                    checkbox(w.skip_errors)
-                        .label("Continue when a mod cannot be downloaded or installed (skipped mods are listed at the end)")
-                        .text_size(14)
-                        .on_toggle(Message::SkipErrors)
-                ),
-            ]
-            .spacing(16),
-        )
-        .into()
+        let manual: Vec<&api::ExternalResource> = w.summary.as_ref().map(|s| s.manual_downloads().collect()).unwrap_or_default();
+        let manual_card = (!manual.is_empty()).then(|| {
+            let mut list = column![text(format!(
+                "{} mod(s) are not on Nexus Mods. During the download you will be asked to fetch them in your browser; c2mo2 picks the file up from your Downloads folder.",
+                manual.len()
+            ))
+            .size(13)]
+            .spacing(8);
+            for r in manual {
+                let name = if r.optional { format!("{} (optional)", r.name) } else { r.name.clone() };
+                list = list.push(row![text(name).size(14).width(Length::FillPortion(2)), text(r.url.clone()).size(12).style(style::accent).width(Length::FillPortion(3))].spacing(12));
+            }
+            section("Manual downloads", list)
+        });
+        let mut col = column![
+            page_title("Ready to build", "Check the plan, then start. Every stage is resumable if it stops part way."),
+            card(grid),
+        ]
+        .spacing(16);
+        if let Some(manual_card) = manual_card {
+            col = col.push(manual_card);
+        }
+        col = col.push(card(
+            checkbox(w.skip_errors)
+                .label("Continue when a mod cannot be downloaded or installed (skipped mods are listed at the end)")
+                .text_size(14)
+                .on_toggle(Message::SkipErrors),
+        ));
+        scroll(col).into()
     }
 
     fn view_progress(&self) -> Element<'_, Message> {
@@ -2037,11 +2218,24 @@ impl App {
         if s.downloads_dir != s.out.join("downloads") {
             info = info.push(hint(format!("Downloads: {}", s.downloads_dir.display())));
         }
-        for l in s.layers.iter().filter(|l| !l.skipped.is_empty()) {
-            info = info.push(notice(
-                format!("{}: {} mod(s) skipped by the last run", l.name, l.skipped.len()),
-                style::WARNING,
-            ));
+        for (i, l) in s.layers.iter().enumerate().filter(|(_, l)| !l.skipped.is_empty()) {
+            let mut lines = vec![format!("{}: {} mod(s) skipped by the last run", l.name, l.skipped.len())];
+            for m in l.skipped.iter().filter(|m| m.reason.starts_with("manual download")) {
+                lines.push(format!("{} -- {}", m.name, m.reason));
+            }
+            info = info.push(
+                container(
+                    row![
+                        text(lines.join("\n")).size(13).width(Fill),
+                        secondary("Try again").on_press_maybe(idle(Message::RetryLayer(i))),
+                    ]
+                    .spacing(12)
+                    .align_y(Center),
+                )
+                .padding([10, 14])
+                .width(Fill)
+                .style(style::notice(style::WARNING)),
+            );
         }
 
         let head = |t: &'static str| text(t).size(11).font(style::BOLD).style(style::muted);

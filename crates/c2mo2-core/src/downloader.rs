@@ -9,7 +9,9 @@
 //! `source.type == "bundle"` needs no network: the curator packed the mod into the
 //! collection archive, which `fetch` already unpacked; a folder is zipped and a file is
 //! copied into the downloads folder so downstream stages always see an archive.
-//! Other source types (`browse`, `manual`, ...) are recorded as `unsupported`.
+//! `browse` and `manual` sources are files the user downloads by hand from the curator's
+//! link; [`crate::manual_downloads`] finds or asks for them, one at a time, before the
+//! parallel downloads start. Any other source type is recorded as `unsupported`.
 
 use std::fs;
 use std::io::{self, Read, Seek, Write};
@@ -25,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::manifest::{load_manifest, InstallMode, Mod};
+use crate::manual_downloads;
 use crate::nexus::{NexusClient, NexusError};
 use crate::reporter::{Bytes, Reporter};
 use crate::util::{fmt_bytes, md5_file, replace_file, write_json, Ini, IO_CHUNK};
@@ -34,7 +37,7 @@ const DIRECT_MAX_RETRIES: u32 = 3;
 /// Where `fetch` leaves the collection archive's bundled mods, next to collection.json.
 pub const BUNDLED_DIR: &str = "bundled";
 /// Source types this stage turns into an archive on disk.
-pub const SUPPORTED_SOURCE_TYPES: [&str; 3] = ["nexus", "direct", "bundle"];
+pub const SUPPORTED_SOURCE_TYPES: [&str; 5] = ["nexus", "direct", "bundle", "browse", "manual"];
 const REPORT_EVERY: u64 = 2 << 20;
 
 /// Nexus domain -> MO2 short game name.
@@ -76,6 +79,8 @@ pub enum DownloadStatus {
     #[default]
     Error,
     Unsupported,
+    /// A manual download (`browse`/`manual` source) nobody provided.
+    Manual,
 }
 
 impl DownloadStatus {
@@ -86,6 +91,7 @@ impl DownloadStatus {
             Self::Md5Mismatch => "MISMATCH",
             Self::Error => "ERROR",
             Self::Unsupported => "unsupported",
+            Self::Manual => "MANUAL",
         }
     }
     pub fn is_present(self) -> bool {
@@ -113,6 +119,9 @@ pub struct DownloadEntry {
     pub error: Option<String>,
     pub source_type: String,
     pub url: Option<String>,
+    /// A manual download the user chose to go without when asked.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub user_skipped: bool,
 }
 
 impl Default for DownloadEntry {
@@ -135,6 +144,7 @@ impl Default for DownloadEntry {
             error: None,
             source_type: "nexus".into(),
             url: None,
+            user_skipped: false,
         }
     }
 }
@@ -250,7 +260,7 @@ pub fn write_meta(meta_path: &Path, f: &MetaFields) -> Result<()> {
     ini.write(meta_path)
 }
 
-fn meta_path(dest: &Path) -> PathBuf {
+pub(crate) fn meta_path(dest: &Path) -> PathBuf {
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
     name.push(".meta");
     dest.with_file_name(name)
@@ -711,10 +721,12 @@ pub struct DownloadOptions<'a> {
     pub json_path: Option<&'a Path>,
     /// Only download mods whose `source.tag` (or name) is in this set.
     pub only_tags: Option<&'a std::collections::HashSet<String>>,
+    /// Also look here for manual downloads (`--manual-dir`).
+    pub manual_dir: Option<&'a Path>,
 }
 
 /// Download every mod of the manifest. Returns the run state and whether every
-/// download is present (no errors, no md5 mismatches).
+/// download is present (no errors, no md5 mismatches, no missing manual downloads).
 pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Reporter) -> Result<(RunState, bool)> {
     let manifest = load_manifest(opts.manifest_path)?;
     let Some(domain) = manifest.domain() else {
@@ -778,34 +790,65 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
     };
     let start = Instant::now();
     let shared = Mutex::new(state);
-    crate::util::pool(jobs).install(|| {
-        // `try_for_each` stops handing out new mods once the user cancels.
-        let _ = selected.par_iter().with_max_len(1).try_for_each(|m| {
-            if rep.cancelled() {
-                return Err(());
+    let record = |entry: DownloadEntry, counted_bytes: u64| {
+        let size_str = entry.size.filter(|s| *s > 0).map(fmt_bytes).unwrap_or_else(|| "-".into());
+        let mut line = format!("{:<8} {}  {size_str}", entry.status.label(), entry.file_name.as_deref().unwrap_or(&entry.name));
+        if let (Some(err), false) = (&entry.error, entry.status == DownloadStatus::Skipped) {
+            line.push_str(&format!("  ({err})"));
+        }
+        let done = tracker.file_done(&line, counted_bytes);
+        let mut st = shared.lock();
+        st.entries.push(entry);
+        if done.is_multiple_of(CHECKPOINT_EVERY) {
+            let _ = write_json(&downloads_json, &*st);
+        }
+    };
+
+    // Manual downloads first, one at a time: they may need the user, who can then
+    // leave the long unattended part running.
+    let (manual, automatic): (Vec<&Mod>, Vec<&Mod>) = selected.into_iter().partition(|m| manual_downloads::is_manual(&m.source.kind));
+    let mut stopped = false;
+    if !manual.is_empty() {
+        let finder = manual_downloads::Finder::new(opts.out_dir, opts.manual_dir);
+        rep.log(&format!(
+            "{} mod(s) must be downloaded by hand; looking in {}",
+            manual.len(),
+            finder.dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
+        for (i, m) in manual.iter().enumerate() {
+            let req = manual_downloads::ManualDownload::for_mod(m, i + 1, manual.len(), finder.dirs().to_vec());
+            match manual_downloads::obtain(m, req, opts.out_dir, game_name, &finder, rep) {
+                Ok(entry) => {
+                    let bytes = entry.size.filter(|_| entry.status.is_present()).unwrap_or(0);
+                    record(entry, bytes);
+                }
+                Err(manual_downloads::Cancelled) => {
+                    stopped = true;
+                    break;
+                }
             }
-            let entry = download_mod(&ctx, m);
-            let size_str = entry.size.filter(|s| *s > 0).map(fmt_bytes).unwrap_or_else(|| "-".into());
-            let mut line = format!("{:<8} {}  {size_str}", entry.status.label(), entry.file_name.as_deref().unwrap_or(&entry.name));
-            if let (Some(err), false) = (&entry.error, entry.status == DownloadStatus::Skipped) {
-                line.push_str(&format!("  ({err})"));
-            }
-            let extra = if entry.status == DownloadStatus::Skipped {
-                entry.size.unwrap_or(0)
-            } else {
-                0
-            };
-            let done = tracker.file_done(&line, extra);
-            let mut st = shared.lock();
-            st.entries.push(entry);
-            if done.is_multiple_of(CHECKPOINT_EVERY) {
-                let _ = write_json(&downloads_json, &*st);
-            }
-            Ok(())
+        }
+    }
+    if !stopped && !rep.cancelled() {
+        crate::util::pool(jobs).install(|| {
+            // `try_for_each` stops handing out new mods once the user cancels.
+            let _ = automatic.par_iter().with_max_len(1).try_for_each(|m| {
+                if rep.cancelled() {
+                    return Err(());
+                }
+                let entry = download_mod(&ctx, m);
+                let extra = if entry.status == DownloadStatus::Skipped {
+                    entry.size.unwrap_or(0)
+                } else {
+                    0
+                };
+                record(entry, extra);
+                Ok(())
+            });
         });
-    });
+    }
     let mut state = shared.into_inner();
-    if rep.cancelled() {
+    if stopped || rep.cancelled() {
         let _ = write_json(&downloads_json, &state);
         anyhow::bail!("download cancelled");
     }
@@ -825,18 +868,19 @@ pub fn run_download(client: &NexusClient, opts: &DownloadOptions, rep: &dyn Repo
     rep.done(
         "download",
         &format!(
-            "done in {:.1}s: ok={} skipped={} md5_mismatch={} error={} unsupported={}  total={}",
+            "done in {:.1}s: ok={} skipped={} md5_mismatch={} error={} unsupported={} manual_missing={}  total={}",
             start.elapsed().as_secs_f64(),
             count(DownloadStatus::Ok),
             count(DownloadStatus::Skipped),
             count(DownloadStatus::Md5Mismatch),
             count(DownloadStatus::Error),
             count(DownloadStatus::Unsupported),
+            count(DownloadStatus::Manual),
             fmt_bytes(total_bytes)
         ),
     );
     rep.log(&format!("downloads.json: {}", downloads_json.display()));
-    let ok = count(DownloadStatus::Md5Mismatch) == 0 && count(DownloadStatus::Error) == 0;
+    let ok = count(DownloadStatus::Md5Mismatch) == 0 && count(DownloadStatus::Error) == 0 && count(DownloadStatus::Manual) == 0;
     Ok((state, ok))
 }
 
@@ -908,6 +952,7 @@ mod tests {
             selected_optional: Some(&Selection::from([2])),
             json_path: Some(&downloads_json),
             only_tags: None,
+            manual_dir: None,
         };
         let (state, ok) = run_download(&NexusClient::new(None), &opts, &NullReporter).unwrap();
         assert!(ok);
@@ -938,6 +983,121 @@ mod tests {
             .into_iter()
             .filter(|entry| entry.optional)
             .all(|entry| { mods_dir.join(entry.folder).join("textures/included.dds").exists() }));
+    }
+
+    fn zip_with(path: &Path, inner: &str, content: &[u8]) {
+        let mut z = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        z.start_file(inner, zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(content).unwrap();
+        z.finish().unwrap();
+    }
+
+    fn manual_manifest(root: &Path, md5: &str) -> PathBuf {
+        let manifest_path = root.join("collection.json");
+        write_json(
+            &manifest_path,
+            &serde_json::json!({
+                "info": {"domainName": "skyrimspecialedition"},
+                "mods": [
+                    {"name": "Modern Stagger Lock AE", "version": "1.0.0", "source": {
+                        "type": "browse", "tag": "msl", "md5": md5,
+                        "url": "https://github.com/example/ModernStaggerLock/releases/tag/v1.07a"
+                    }},
+                    {"name": "Required", "source": {"type": "bundle", "tag": "req", "fileExpression": "required"}}
+                ]
+            }),
+        )
+        .unwrap();
+        let bundled = root.join(BUNDLED_DIR).join("required").join("textures");
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(bundled.join("required.dds"), b"r").unwrap();
+        manifest_path
+    }
+
+    #[test]
+    fn a_manual_download_found_in_the_manual_dir_is_installed_like_any_other() {
+        use crate::archive_inspect::run_inspect;
+        use crate::installer::{run_install, InstallOptions};
+        use crate::reporter::NullReporter;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let inbox = root.join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        let archive = inbox.join("ModernStaggerLock.zip");
+        zip_with(&archive, "SKSE/Plugins/ModernStaggerLock.dll", b"dll");
+        let md5 = md5_file(&archive).unwrap();
+        let manifest_path = manual_manifest(root, &md5);
+        let downloads = root.join("downloads");
+        let downloads_json = root.join("downloads.json");
+        let opts = DownloadOptions {
+            manifest_path: &manifest_path,
+            out_dir: &downloads,
+            jobs: 1,
+            limit: None,
+            include_optional: true,
+            selected_optional: None,
+            json_path: Some(&downloads_json),
+            only_tags: None,
+            manual_dir: Some(&inbox),
+        };
+        let (state, ok) = run_download(&NexusClient::new(None), &opts, &NullReporter).unwrap();
+        assert!(ok);
+        let msl = state.entries.iter().find(|e| e.tag.as_deref() == Some("msl")).unwrap();
+        assert_eq!(msl.status, DownloadStatus::Ok);
+        assert_eq!(msl.source_type, "browse");
+        assert!(downloads.join("ModernStaggerLock.zip").is_file());
+
+        let inspect_json = root.join("inspect.json");
+        let (_, errors) = run_inspect(&downloads_json, Some(&inspect_json), 1, &NullReporter).unwrap();
+        assert_eq!(errors, 0);
+        let mods_dir = root.join("mods");
+        let (_, installed, errors) = run_install(
+            &InstallOptions {
+                inspect_json,
+                mods_dir: Some(mods_dir.clone()),
+                jobs: 1,
+                ..Default::default()
+            },
+            &NullReporter,
+        )
+        .unwrap();
+        assert_eq!(errors, 0);
+        let entry = installed.entries.iter().find(|e| e.tag == "msl").unwrap();
+        assert!(mods_dir.join(&entry.folder).join("SKSE/Plugins/ModernStaggerLock.dll").is_file());
+    }
+
+    #[test]
+    fn a_missing_manual_download_fails_the_stage_without_stopping_the_others() {
+        use crate::reporter::NullReporter;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let manifest_path = manual_manifest(root, "0123456789abcdef0123456789abcdef");
+        let downloads = root.join("downloads");
+        let downloads_json = root.join("downloads.json");
+        let opts = DownloadOptions {
+            manifest_path: &manifest_path,
+            out_dir: &downloads,
+            jobs: 1,
+            limit: None,
+            include_optional: true,
+            selected_optional: None,
+            json_path: Some(&downloads_json),
+            only_tags: None,
+            manual_dir: None,
+        };
+        let (state, ok) = run_download(&NexusClient::new(None), &opts, &NullReporter).unwrap();
+        assert!(!ok);
+        let status = |tag: &str| state.entries.iter().find(|e| e.tag.as_deref() == Some(tag)).unwrap().status;
+        assert_eq!(status("msl"), DownloadStatus::Manual);
+        assert_eq!(status("req"), DownloadStatus::Ok);
+
+        let failures = crate::create::download_failures(&downloads_json);
+        assert_eq!(failures.unavailable.len(), 1);
+        assert!(failures.unavailable[0].1.contains("github.com/example"));
+        assert!(!failures.allowed(false, false));
+        assert!(failures.allowed(true, false));
     }
 
     #[test]

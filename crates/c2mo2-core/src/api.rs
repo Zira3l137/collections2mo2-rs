@@ -161,9 +161,33 @@ pub struct CollectionSummary {
     pub revisions: Vec<RevisionChoice>,
     /// Game versions the revision was built against (`1.6.1170.0`).
     pub game_versions: Vec<String>,
+    /// Files the revision gets from outside Nexus Mods.
+    pub external_resources: Vec<ExternalResource>,
+}
+
+/// A file a collection revision gets from another site.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExternalResource {
+    pub name: String,
+    /// `direct` (fetched automatically), `browse` or `manual` (downloaded by hand).
+    pub kind: String,
+    pub url: String,
+    pub optional: bool,
+}
+
+impl ExternalResource {
+    /// Whether the user has to download it in a browser.
+    pub fn is_manual(&self) -> bool {
+        crate::manual_downloads::is_manual(&self.kind)
+    }
 }
 
 impl CollectionSummary {
+    /// The files the user will be asked to download by hand.
+    pub fn manual_downloads(&self) -> impl Iterator<Item = &ExternalResource> {
+        self.external_resources.iter().filter(|r| r.is_manual())
+    }
+
     /// Published revisions, newest first; every revision if none is published.
     pub fn published_revisions(&self) -> Vec<RevisionChoice> {
         let published: Vec<RevisionChoice> = self.revisions.iter().filter(|r| r.status == "published").cloned().collect();
@@ -187,6 +211,7 @@ query($slug: String!, $revision: Int) {
   collectionRevision(slug: $slug, revision: $revision, viewAdultContent: true) {
     revisionNumber modCount totalSize downloadLink
     gameVersions { reference }
+    externalResources { name resourceType resourceUrl optional }
   }
 }
 "#;
@@ -246,6 +271,18 @@ pub fn fetch_collection_summary(url: &str, revision: Option<i64>) -> ApiResult<C
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let external_resources = rev
+        .get("externalResources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|r| ExternalResource {
+            name: text(r.get("name")),
+            kind: text(r.get("resourceType")),
+            url: text(r.get("resourceUrl")),
+            optional: r.get("optional").and_then(Value::as_bool).unwrap_or(false),
+        })
+        .collect();
     let name = text(coll.get("name"));
     let domain = text(coll.pointer("/game/domainName"));
     Ok(CollectionSummary {
@@ -261,6 +298,7 @@ pub fn fetch_collection_summary(url: &str, revision: Option<i64>) -> ApiResult<C
         latest_revision_number: as_i64(coll.pointer("/latestPublishedRevision/revisionNumber")).unwrap_or(rev_number),
         revisions,
         game_versions,
+        external_resources,
     })
 }
 

@@ -5,10 +5,12 @@
 //! trait is `Send + Sync`, so parallel workers report straight from their own threads.
 
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use crate::manual_downloads::{ManualAnswer, ManualDownload};
 use crate::optional_mods::OptionalMod;
 use crate::util::fmt_bytes;
 
@@ -35,6 +37,15 @@ pub trait Reporter: Send + Sync {
     /// Noninteractive implementations keep the supplied defaults.
     fn choose_optional_mods(&self, choices: &[OptionalMod]) -> Option<Vec<bool>> {
         Some(choices.iter().map(|choice| choice.selected).collect())
+    }
+    /// Ask the user to download a mod from another site (`request.url`) and hand over
+    /// the file. `probe` looks for it in the searched folders: an implementation that
+    /// waits on the user may call it now and then and answer [`ManualAnswer::File`] as
+    /// soon as it finds the file. Noninteractive implementations answer
+    /// [`ManualAnswer::NotAsked`].
+    fn manual_download(&self, request: &ManualDownload, probe: &dyn Fn() -> Option<PathBuf>) -> ManualAnswer {
+        let _ = (request, probe);
+        ManualAnswer::NotAsked
     }
     /// Whether the user asked to stop. Long stages check this between units of work
     /// and give up with an error, so a run unwinds cleanly at the next boundary.
@@ -94,6 +105,52 @@ impl ConsoleReporter {
 }
 
 impl Reporter for ConsoleReporter {
+    fn manual_download(&self, req: &ManualDownload, _probe: &dyn Fn() -> Option<PathBuf>) -> ManualAnswer {
+        if !io::stdin().is_terminal() {
+            return ManualAnswer::NotAsked;
+        }
+        self.write(&format!("\nManual download {} of {}: {}", req.position, req.count, req.label()));
+        self.write(&format!("  Get it from:   {}", req.source_hint()));
+        if !req.instructions.is_empty() {
+            self.write(&format!("  Curator's note: {}", req.instructions));
+        }
+        let mut file = Vec::new();
+        if let Some(n) = &req.file_name {
+            file.push(n.clone());
+        }
+        if let Some(size) = req.size {
+            file.push(fmt_bytes(size));
+        }
+        if let Some(md5) = &req.md5 {
+            file.push(format!("md5 {md5}"));
+        }
+        if !file.is_empty() {
+            self.write(&format!("  Expected file: {}", file.join(", ")));
+        }
+        let dirs: Vec<String> = req.searched.iter().map(|d| d.display().to_string()).collect();
+        self.write(&format!("  Looked in:     {}", dirs.join(", ")));
+        if let Some(problem) = &req.problem {
+            eprintln!("  ! {problem}");
+        }
+        print!("Download it, then press Enter to look again, or type the file's path; 's' skips this mod, 'q' cancels: ");
+        if io::stdout().flush().is_err() {
+            return ManualAnswer::NotAsked;
+        }
+        let mut input = String::new();
+        match io::stdin().read_line(&mut input) {
+            Ok(0) | Err(_) => return ManualAnswer::Cancel,
+            Ok(_) => {}
+        }
+        // "Copy as path" in Explorer wraps the path in quotes.
+        let answer = input.trim().trim_matches('"').trim();
+        match answer.to_ascii_lowercase().as_str() {
+            "" => ManualAnswer::Rescan,
+            "s" => ManualAnswer::Skip,
+            "q" => ManualAnswer::Cancel,
+            _ => ManualAnswer::File(PathBuf::from(answer)),
+        }
+    }
+
     fn choose_optional_mods(&self, choices: &[OptionalMod]) -> Option<Vec<bool>> {
         let defaults = || choices.iter().map(|choice| choice.selected).collect();
         if !io::stdin().is_terminal() {

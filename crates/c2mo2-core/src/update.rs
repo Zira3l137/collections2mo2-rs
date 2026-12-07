@@ -28,7 +28,7 @@ use crate::build::DEFAULT_MO2_VERSION;
 use crate::categories;
 use crate::create::{
     download_failures, inspect_failures, install_failures, migrate_instance, migrate_legacy_instance, profile_is_current, read_json_obj, relative_posix,
-    render_profile, LayerPaths, Paths, MD5_MISMATCH_REASON, STAGE_FILES,
+    render_profile, LayerPaths, Paths, STAGE_FILES,
 };
 use crate::downloader::{run_download, DownloadOptions};
 use crate::installer::{rmtree, run_install, stamp_owner, InstallEntry, InstallFile, InstallOptions};
@@ -664,6 +664,8 @@ pub struct UpdateOptions<'a> {
     pub purge_old: bool,
     pub choices_overrides: Option<PathBuf>,
     pub optional: OptionalPolicy,
+    /// Also look here for files the user downloaded by hand (`--manual-dir`).
+    pub manual_dir: Option<PathBuf>,
     /// Asked after the plan is shown, unless `yes` is set.
     pub confirm: Option<&'a (dyn Fn() -> Confirm + Sync)>,
 }
@@ -682,6 +684,7 @@ impl UpdateOptions<'_> {
             purge_old: false,
             choices_overrides: None,
             optional: OptionalPolicy::Ask,
+            manual_dir: None,
             confirm: None,
         }
     }
@@ -1011,6 +1014,7 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
             selected_optional: Some(&new_selection),
             json_path: Some(&tmp_downloads),
             only_tags: Some(&install_tags),
+            manual_dir: opts.manual_dir.as_deref(),
         };
         match run_download(&client, &dopts, rep) {
             Err(e) => {
@@ -1019,19 +1023,24 @@ fn update_inner(opts: &UpdateOptions, rep: &dyn Reporter, outcome: &mut UpdateOu
             }
             Ok((_, true)) => {}
             Ok((_, false)) => {
-                let (unavailable, mismatched) = download_failures(&tmp_downloads);
-                let allow = skip || opts.allow_missing;
-                if !allow || (!mismatched.is_empty() && !skip) || (unavailable.is_empty() && mismatched.is_empty()) {
+                let failures = download_failures(&tmp_downloads);
+                if !failures.allowed(opts.allow_missing, skip) {
+                    for (name, reason) in failures.unavailable.iter().filter(|(_, r)| r.starts_with("manual download")) {
+                        rep.warn(&format!("{name}: {reason}"));
+                    }
                     rep.warn("one or more archives failed to download; nothing was changed");
                     return Ok(1);
                 }
-                let flag = if skip { "--skip-errors" } else { "--allow-missing" };
-                rep.warn(&format!("{} archive(s) skipped ({flag}):", unavailable.len() + mismatched.len()));
-                for (n, e) in &unavailable {
-                    skip_mod(&mut skipped, n, "download", e);
-                }
-                for n in &mismatched {
-                    skip_mod(&mut skipped, n, "download", MD5_MISMATCH_REASON);
+                let flag = if failures.unavailable.is_empty() && failures.mismatched.is_empty() {
+                    "skipped when asked"
+                } else if skip {
+                    "--skip-errors"
+                } else {
+                    "--allow-missing"
+                };
+                rep.warn(&format!("{} archive(s) skipped ({flag}):", failures.count()));
+                for (n, e) in failures.all() {
+                    skip_mod(&mut skipped, &n, "download", &e);
                 }
             }
         }
