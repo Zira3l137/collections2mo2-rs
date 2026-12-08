@@ -35,6 +35,7 @@ use crate::manifest::{load_manifest, Manifest, Mod, PluginEntry};
 use crate::naming::{assign_folder_names, mod_folder_name};
 use crate::reporter::Reporter;
 use crate::sevenzip;
+use crate::sevenzip::ArchiveEntry;
 use crate::util::{ext_lower, md5_file, read_json, write_json};
 
 pub const PLUGIN_EXTS: [&str; 3] = [".esp", ".esm", ".esl"];
@@ -195,16 +196,23 @@ fn index_tree(base: &Path) -> HashMap<String, String> {
     index
 }
 
-fn place_file(src: &Path, target: &Path, last_use: bool) -> std::io::Result<()> {
+fn place_file(src: &Path, target: &Path, last_use: bool, made: &mut HashSet<PathBuf>) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+        if !made.contains(parent) {
+            fs::create_dir_all(parent)?;
+            made.insert(parent.to_path_buf());
+        }
     }
     if last_use {
-        if target.exists() {
-            let _ = fs::remove_file(target);
-        }
+        // rename replaces an existing target; only a read-only or held one needs help.
         if fs::rename(src, target).is_ok() {
             return Ok(());
+        }
+        if target.exists() {
+            let _ = fs::remove_file(target);
+            if fs::rename(src, target).is_ok() {
+                return Ok(());
+            }
         }
     }
     fs::copy(src, target)?;
@@ -261,10 +269,11 @@ fn place_pairs(base: &Path, pairs: &[(String, String)], dest_root: &Path, warnin
         *remaining.entry(src.as_path()).or_default() += 1;
     }
     let mut placed = 0;
+    let mut made = HashSet::new();
     for (src, target) in &ops {
         let left = remaining.get_mut(src.as_path()).expect("counted");
         *left -= 1;
-        place_file(src, target, *left == 0).with_context(|| format!("placing {}", target.display()))?;
+        place_file(src, target, *left == 0, &mut made).with_context(|| format!("placing {}", target.display()))?;
         placed += 1;
         let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if GAME_FILE_EXTS.contains(&ext_lower(&name).as_str()) {
@@ -276,7 +285,10 @@ fn place_pairs(base: &Path, pairs: &[(String, String)], dest_root: &Path, warnin
 
 // --------------------------------------------------------------------- strategies
 
-fn plan_replicate(m: &Mod, base: &Path, warnings: &mut Vec<String>) -> Vec<(String, String)> {
+/// Map `m.hashes` onto the extracted tree. `verify` re-hashes every file; it is pointless
+/// when the archive itself matched the collection's MD5 and no patches apply, because the
+/// curator's per-file hashes were taken from that very archive.
+fn plan_replicate(m: &Mod, base: &Path, verify: bool, warnings: &mut Vec<String>) -> Vec<(String, String)> {
     if m.has_patches() {
         warnings.push("patches not implemented".into());
     }
@@ -301,7 +313,7 @@ fn plan_replicate(m: &Mod, base: &Path, warnings: &mut Vec<String>) -> Vec<(Stri
         .map(|(rel, actual, expected)| match actual {
             None => (rel.clone(), None, Some(format!("replicate: file listed in manifest is missing: {rel}"))),
             Some(a) => {
-                let warn = if expected.is_empty() {
+                let warn = if expected.is_empty() || !verify {
                     None
                 } else {
                     match md5_file(&base.join(a)) {
@@ -351,6 +363,139 @@ fn plan_fomod(base: &Path, choices: Option<&Value>, warnings: &mut Vec<String>, 
     let plan = fomod::evaluate(&config, Some(&listing), choices, resolver.as_ref().map(|r| r as fomod::FileState));
     warnings.extend(plan.warnings.iter().cloned());
     Some((root, plan))
+}
+
+// ------------------------------------------------------------ selective extraction
+
+/// Unpacking more than this many bytes just to read a FOMOD's `ModuleConfig.xml` (it sits
+/// late in a solid 7z/RAR stream) costs more than extracting the whole archive saves.
+const CONFIG_DECODE_BUDGET: u64 = 32 << 20;
+
+fn norm_rel(p: &str) -> String {
+    p.replace('\\', "/").trim_matches('/').to_string()
+}
+
+/// Archive file paths (not folders) wanted for `sources`, each a file or a folder relative
+/// to `prefix`. Matching is case-insensitive: archives often spell one folder two ways,
+/// which Windows merges on disk.
+fn members_for(files: &[&ArchiveEntry], prefix: &str, sources: &[String]) -> Vec<String> {
+    let lower_prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", prefix.to_lowercase())
+    };
+    let mut wanted_files: HashSet<String> = HashSet::new();
+    let mut wanted_dirs: Vec<String> = Vec::new();
+    for s in sources {
+        let key = norm_rel(s).to_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        wanted_files.insert(format!("{lower_prefix}{key}"));
+        wanted_dirs.push(format!("{lower_prefix}{key}/"));
+    }
+    let mut out: Vec<String> = files
+        .iter()
+        .filter(|e| {
+            let lower = e.path.to_lowercase();
+            wanted_files.contains(&lower) || wanted_dirs.iter().any(|d| lower.starts_with(d.as_str()))
+        })
+        .map(|e| e.path.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the selective path settled for a FOMOD archive.
+struct SelectivePlan {
+    base: PathBuf,
+    pairs: Vec<(String, String)>,
+}
+
+/// Replay a FOMOD from the archive listing and extract only the files the plan places.
+/// `None` means "do it the old way" (no listing, config missing or too deep in a solid
+/// stream, parse error); nothing has been recorded in `r` in that case.
+fn select_fomod(ctx: &InstallCtx, job: &ModJob, r: &mut InstallEntry, archive: &Path, tmp: &Path) -> Result<Option<SelectivePlan>> {
+    let Ok(entries) = sevenzip::list_archive(archive) else { return Ok(None) };
+    let config_idx = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.is_dir && crate::util::basename(&e.path).eq_ignore_ascii_case("moduleconfig.xml"))
+        .min_by_key(|(_, e)| e.path.matches('/').count())
+        .map(|(i, _)| i);
+    let Some(config_idx) = config_idx else { return Ok(None) };
+    let config_path = norm_rel(&entries[config_idx].path);
+    // `<root>/fomod/ModuleConfig.xml`; a config without a `fomod` parent keeps the old path.
+    let mut parts: Vec<&str> = config_path.split('/').collect();
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    parts.truncate(parts.len() - 2);
+    let prefix = parts.join("/");
+    let total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+    if sevenzip::bytes_before(archive, &entries, config_idx) > CONFIG_DECODE_BUDGET.max(total / 10) {
+        return Ok(None);
+    }
+    let mut warnings = sevenzip::extract(archive, tmp, Some(std::slice::from_ref(&entries[config_idx].path)))?;
+    let config = match fomod::parse_config(&tmp.join(&config_path)) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    let files: Vec<&ArchiveEntry> = entries.iter().filter(|e| !e.is_dir).collect();
+    let lower_prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", prefix.to_lowercase())
+    };
+    let listing: Vec<String> = files
+        .iter()
+        .map(|e| norm_rel(&e.path))
+        .filter(|p| p.to_lowercase().starts_with(&lower_prefix))
+        .map(|p| p[lower_prefix.len()..].to_string())
+        .collect();
+    let m = job.m;
+    let (choices, strategy) = if m.has_choices() {
+        (m.choices.as_ref(), "fomod-choices")
+    } else if let Some(c) = ctx.overrides.get(&r.tag) {
+        (Some(c), "fomod-overrides")
+    } else {
+        (None, "fomod-defaults")
+    };
+    let resolver = ctx.file_state.map(|fs| move |name: &str| fs.state(name));
+    let plan = fomod::evaluate(&config, Some(&listing), choices, resolver.as_ref().map(|r| r as fomod::FileState));
+    let sources: Vec<String> = plan.files.iter().map(|(s, _)| s.clone()).collect();
+    let members = members_for(&files, &prefix, &sources);
+    if !members.is_empty() {
+        warnings.extend(sevenzip::extract(archive, tmp, Some(&members))?);
+    }
+    r.warnings.extend(warnings);
+    r.warnings.extend(plan.warnings.iter().cloned());
+    r.strategy = strategy.into();
+    r.fomod_resolved_deps = plan.resolved_deps;
+    r.fomod_unknown_deps = plan.unknown_deps;
+    Ok(Some(SelectivePlan {
+        base: if prefix.is_empty() { tmp.to_path_buf() } else { tmp.join(&prefix) },
+        pairs: plan.files,
+    }))
+}
+
+/// Extract only the files a replicate mod lists. `false`: listing failed, extract it all.
+fn select_replicate(m: &Mod, r: &mut InstallEntry, archive: &Path, tmp: &Path) -> Result<bool> {
+    let Ok(entries) = sevenzip::list_archive(archive) else { return Ok(false) };
+    let files: Vec<&ArchiveEntry> = entries.iter().filter(|e| !e.is_dir).collect();
+    let wanted: HashSet<String> = m.hashes.iter().map(|h| norm_rel(&h.path).to_lowercase()).filter(|p| !p.is_empty()).collect();
+    let members: Vec<String> = files
+        .iter()
+        .filter(|e| wanted.contains(&norm_rel(&e.path).to_lowercase()))
+        .map(|e| e.path.clone())
+        .collect();
+    if !members.is_empty() {
+        r.warnings.extend(sevenzip::extract(archive, tmp, Some(&members))?);
+    } else {
+        fs::create_dir_all(tmp)?;
+    }
+    Ok(true)
 }
 
 // ------------------------------------------------------------------------ one mod
@@ -419,14 +564,16 @@ pub fn install_one(ctx: &InstallCtx, job: &ModJob) -> InstallEntry {
     }
     let tmp = ctx.tmp_root.join(safe_component(if tag.is_empty() { &r.folder } else { &tag }));
     rmtree(&tmp);
+    let started = std::time::Instant::now();
     let res = install_into(ctx, job, &mut r, &tmp, &dest_root);
     rmtree(&tmp);
+    let secs = started.elapsed().as_secs_f64();
     if let Err(err) = res {
         tracing::error!(mod_name = %r.name, folder = %r.folder, archive = ?job.entry.fields.path, "install failed: {err:#}");
         r.strategy = "failed".into();
         r.warnings.push(format!("install failed: {err:#}"));
     } else {
-        tracing::debug!(mod_name = %r.name, folder = %r.folder, strategy = %r.strategy, files = r.file_count, "installed");
+        tracing::debug!(mod_name = %r.name, folder = %r.folder, strategy = %r.strategy, files = r.file_count, secs = format_args!("{secs:.2}"), "installed");
         for w in &r.warnings {
             tracing::warn!(mod_name = %r.name, "{w}");
         }
@@ -435,17 +582,37 @@ pub fn install_one(ctx: &InstallCtx, job: &ModJob) -> InstallEntry {
 }
 
 fn install_into(ctx: &InstallCtx, job: &ModJob, r: &mut InstallEntry, tmp: &Path, dest_root: &Path) -> Result<()> {
-    let archive = job.entry.fields.path.as_deref().context("inspect entry has no archive path")?;
-    r.warnings.extend(sevenzip::extract(Path::new(archive), tmp, None)?);
+    let archive = Path::new(job.entry.fields.path.as_deref().context("inspect entry has no archive path")?);
+    let m = job.m;
+    let replicate = r.install_mode == "replicate" || !m.hashes.is_empty();
+    // FOMOD and replicate installs use a fraction of their archive (one texture resolution
+    // of three, the listed files): plan from the listing and write only what is placed.
+    let selective = if replicate {
+        select_replicate(m, r, archive, tmp)?.then(|| SelectivePlan {
+            base: tmp.to_path_buf(),
+            pairs: Vec::new(),
+        })
+    } else if job.entry.inspection.has_fomod {
+        select_fomod(ctx, job, r, archive, tmp)?
+    } else {
+        None
+    };
+    if selective.is_none() {
+        rmtree(tmp);
+        r.warnings.extend(sevenzip::extract(archive, tmp, None)?);
+    }
     if dest_root.exists() {
         rmtree(dest_root);
     }
     fs::create_dir_all(dest_root)?;
-    let m = job.m;
     let mut base = tmp.to_path_buf();
-    let pairs = if r.install_mode == "replicate" || !m.hashes.is_empty() {
+    let pairs = if replicate {
         r.strategy = "replicate".into();
-        plan_replicate(m, &base, &mut r.warnings)
+        let verified = archive_verified(job);
+        plan_replicate(m, &base, !verified || m.has_patches(), &mut r.warnings)
+    } else if let Some(sel) = selective {
+        base = sel.base;
+        sel.pairs
     } else {
         let mut fomod_pairs = None;
         if job.entry.inspection.has_fomod {
@@ -486,6 +653,14 @@ fn install_into(ctx: &InstallCtx, job: &ModJob, r: &mut InstallEntry, tmp: &Path
         fs.add_installed(&landed);
     }
     Ok(())
+}
+
+/// The archive on disk is the one the collection pinned: the downloader only keeps a file
+/// whose MD5 matched the manifest's, and `entry.md5` carries the expected value.
+fn archive_verified(job: &ModJob) -> bool {
+    let expected = job.m.source.md5.as_deref().unwrap_or("").trim();
+    let have = job.entry.fields.md5.as_deref().unwrap_or("").trim();
+    !expected.is_empty() && expected.eq_ignore_ascii_case(have)
 }
 
 pub fn root_plugins(dest_root: &Path) -> Vec<String> {
@@ -801,18 +976,27 @@ pub fn run_install(opts: &InstallOptions, rep: &dyn Reporter) -> Result<(PathBuf
     };
     let done = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(total));
-    crate::util::pool(opts.jobs).install(|| {
-        let _ = jobs.par_iter().with_max_len(1).try_for_each(|job| {
-            if rep.cancelled() {
-                return Err(());
-            }
-            let r = install_one(&ctx, job);
-            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-            let flag = if r.warnings.is_empty() { " " } else { "!" };
-            rep.progress(n, Some(total), &format!("{:<16} {flag} {}  ({} files)", r.strategy, r.name, r.file_count), None);
-            results.lock().push(r);
-            Ok(())
-        });
+    // Largest archive first from one shared queue: a 4 GB texture pack picked up last
+    // would otherwise run alone while every other worker sits idle.
+    let mut queue: Vec<&ModJob> = jobs.iter().collect();
+    queue.sort_by_key(|j| std::cmp::Reverse(j.entry.inspection.total_size));
+    let next = AtomicUsize::new(0);
+    let pool = crate::util::pool(crate::util::local_jobs(opts.jobs));
+    let workers = pool.current_num_threads().min(total.max(1));
+    pool.scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|_| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= queue.len() || rep.cancelled() {
+                    break;
+                }
+                let r = install_one(&ctx, queue[i]);
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                let flag = if r.warnings.is_empty() { " " } else { "!" };
+                rep.progress(n, Some(total), &format!("{:<16} {flag} {}  ({} files)", r.strategy, r.name, r.file_count), None);
+                results.lock().push(r);
+            });
+        }
     });
     let mut results = results.into_inner();
     results.sort_by_key(|r| order.get(r.tag.as_str()).copied().unwrap_or(0));
@@ -992,5 +1176,180 @@ mod tests {
         assert!(dest.join("one.esp").is_file() && dest.join("a.esp").is_file());
         assert!(!base.join("opt/a.esp").exists());
         assert_eq!(landed, vec!["one.esp", "a.esp"]);
+    }
+
+    const FOMOD_XML: &str = r#"<config>
+  <moduleName>T</moduleName>
+  <requiredInstallFiles><file source="core.esp"/></requiredInstallFiles>
+  <installSteps order="Explicit"><installStep name="Main"><optionalFileGroups order="Explicit">
+    <group name="Res" type="SelectExactlyOne"><plugins order="Explicit">
+      <plugin name="2K"><files><folder source="2K" destination=""/></files>
+        <typeDescriptor><type name="Recommended"/></typeDescriptor></plugin>
+      <plugin name="4K"><files><folder source="4K" destination=""/></files>
+        <typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+    </plugins></group>
+  </optionalFileGroups></installStep></installSteps>
+</config>"#;
+
+    fn fomod_tree(root: &Path) {
+        for (rel, body) in [
+            ("Wrap/fomod/ModuleConfig.xml", FOMOD_XML.as_bytes()),
+            ("Wrap/Core.esp", b"core".as_slice()),
+            ("Wrap/2K/textures/a.dds", b"2k-a"),
+            ("Wrap/2K/textures/b.dds", b"2k-b"),
+            ("Wrap/4K/textures/a.dds", b"4k-a"),
+            ("Wrap/4K/textures/b.dds", b"4k-b"),
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+    }
+
+    fn tree_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> = crate::util::list_files_rel(dir)
+            .into_iter()
+            .filter(|r| r != "meta.ini")
+            .map(|r| {
+                let body = fs::read(dir.join(&r)).unwrap();
+                (r.to_lowercase(), body)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn install_fomod(archive: &Path, root: &Path) -> (InstallEntry, Vec<(String, Vec<u8>)>) {
+        let mods = root.join("mods");
+        let r = install_single_mod(
+            archive,
+            &mods,
+            &root.join(".tmp"),
+            "F",
+            "F",
+            "SkyrimSE",
+            None,
+            true,
+            None,
+            "",
+            None,
+            None,
+            "f",
+            "1",
+            false,
+        );
+        let tree = tree_of(&mods.join("F"));
+        (r, tree)
+    }
+
+    #[test]
+    fn selective_fomod_installs_only_the_chosen_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fomod_tree(&src);
+        let zp = dir.path().join("f.zip");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&zp).unwrap());
+            for rel in crate::util::list_files_rel(&src) {
+                z.start_file(rel.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(&fs::read(src.join(&rel)).unwrap()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let (r, tree) = install_fomod(&zp, &dir.path().join("z"));
+        assert_eq!(r.strategy, "fomod-defaults", "{:?}", r.warnings);
+        let want: Vec<(String, Vec<u8>)> = vec![
+            ("core.esp".into(), b"core".to_vec()),
+            ("textures/a.dds".into(), b"2k-a".to_vec()),
+            ("textures/b.dds".into(), b"2k-b".to_vec()),
+        ];
+        assert_eq!(tree, want);
+
+        // Same result through 7-Zip (solid .7z), when a binary is available.
+        if sevenzip::ensure_7za().is_ok() {
+            let sz = dir.path().join("f.7z");
+            let st = crate::util::command(sevenzip::ensure_7za().unwrap())
+                .current_dir(&src)
+                .args(["a", "-bd", "-ms=on", sz.to_str().unwrap(), "Wrap"])
+                .status()
+                .unwrap();
+            assert!(st.success());
+            let (r7, tree7) = install_fomod(&sz, &dir.path().join("s"));
+            assert_eq!(r7.strategy, "fomod-defaults", "{:?}", r7.warnings);
+            assert_eq!(tree7, want);
+        }
+    }
+
+    #[test]
+    fn members_for_matches_folders_case_insensitively() {
+        let e = |p: &str| ArchiveEntry {
+            path: p.into(),
+            size: 1,
+            ..Default::default()
+        };
+        let all = [e("W/2K/a.dds"), e("W/2k/b.dds"), e("W/4K/a.dds"), e("W/core.esp"), e("W/2Kx/c.dds")];
+        let files: Vec<&ArchiveEntry> = all.iter().collect();
+        let got = members_for(&files, "W", &["2K".into(), "Core.esp".into()]);
+        assert_eq!(got, vec!["W/2K/a.dds", "W/2k/b.dds", "W/core.esp"]);
+    }
+
+    #[test]
+    fn replicate_extracts_listed_files_and_trusts_a_verified_archive() {
+        use crate::manifest::HashEntry;
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("r.zip");
+        make_zip(&archive, &[("Textures/a.dds", b"a"), ("textures/b.dds", b"b"), ("extra/unused.dds", b"u")]);
+        let archive_md5 = crate::util::md5_file(&archive).unwrap();
+        let hash = |p: &str, m: &str| HashEntry { path: p.into(), md5: m.into() };
+        let mut m = Mod {
+            name: "R".into(),
+            hashes: vec![hash("textures\\A.dds", "0cc175b9c0f1b6a831c399e269772661"), hash("textures/b.dds", "deadbeef")],
+            ..Default::default()
+        };
+        m.source.md5 = Some(archive_md5.clone());
+        let run = |entry_md5: Option<String>, out: &str| {
+            let entry = InspectEntry {
+                fields: crate::archive_inspect::ModFields {
+                    name: "R".into(),
+                    md5: entry_md5,
+                    path: Some(archive.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let overrides = HashMap::new();
+            let mods = dir.path().join(out);
+            let ctx = InstallCtx {
+                mods_dir: &mods,
+                tmp_root: &dir.path().join(".tmp"),
+                game_name: "SkyrimSE",
+                overrides: &overrides,
+                force: false,
+                file_state: None,
+                owner: None,
+            };
+            let r = install_one(
+                &ctx,
+                &ModJob {
+                    entry: &entry,
+                    m: &m,
+                    folder: "R".into(),
+                    category: None,
+                },
+            );
+            (r, tree_of(&mods.join("R")))
+        };
+        // Verified archive: listed files only, no per-file re-hash.
+        let (r, tree) = run(Some(archive_md5.clone()), "v");
+        assert_eq!(r.strategy, "replicate");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(
+            tree.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            vec!["textures/a.dds", "textures/b.dds"]
+        );
+        // Unverified archive: per-file MD5s are still checked.
+        let (r, _) = run(None, "u");
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("MD5 mismatch for textures/b.dds"));
     }
 }

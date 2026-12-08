@@ -314,6 +314,15 @@ pub fn default_jobs() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 32)
 }
 
+/// Workers for the local stages (inspect, install). `--jobs` sizes the download pool,
+/// where Nexus' limits matter; extraction is bound by the disk and the CPU, so use at
+/// least one per core. Capped at 8: each 7-Zip process holds its archive's dictionary
+/// (up to 1.5 GB for ultra-compressed packs) and runs several threads of its own.
+pub fn local_jobs(jobs: usize) -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    jobs.max(cores.min(8)).max(1)
+}
+
 /// Build a scoped rayon pool with `jobs` threads (0 = all cores).
 pub fn pool(jobs: usize) -> rayon::ThreadPool {
     let n = if jobs == 0 { default_jobs() } else { jobs };

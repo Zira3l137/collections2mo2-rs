@@ -14,6 +14,7 @@
 //! The bootstrap is serialised with a lock: parallel inspect/install workers would
 //! otherwise all download into the same folder at once.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -56,11 +57,15 @@ pub fn set_tools_dir(dir: PathBuf) {
     *TOOLS_DIR.write() = dir;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveEntry {
     pub path: String,
     pub size: u64,
     pub is_dir: bool,
+    /// 7z solid block the entry is packed in (`Block = n` in `-slt` output).
+    pub block: Option<u32>,
+    /// Per-entry solid flag (`Solid = +/-`, RAR); `false` means it decodes on its own.
+    pub solid: Option<bool>,
 }
 
 fn run_7z(exe: &Path, args: &[&str]) -> io::Result<Output> {
@@ -207,6 +212,7 @@ fn list_zip(path: &Path) -> Result<Vec<ArchiveEntry>> {
             path: name.trim_end_matches('/').to_string(),
             size: f.size(),
             is_dir,
+            ..Default::default()
         });
     }
     Ok(out)
@@ -225,43 +231,68 @@ fn list_7z(path: &Path) -> Result<Vec<ArchiveEntry>> {
 /// Parse `7za l -slt -ba` output: blank-line separated `Key = Value` blocks.
 pub fn parse_slt(stdout: &str) -> Vec<ArchiveEntry> {
     let mut entries = Vec::new();
-    let mut path = String::new();
-    let mut size = 0u64;
+    let mut cur = ArchiveEntry::default();
     let mut attrs = String::new();
     let mut folder = String::new();
     let mut have = false;
-    let mut flush = |path: &mut String, size: &mut u64, attrs: &mut String, folder: &mut String, have: &mut bool| {
+    let mut flush = |cur: &mut ArchiveEntry, attrs: &mut String, folder: &mut String, have: &mut bool| {
         if *have {
-            entries.push(ArchiveEntry {
-                path: path.replace('\\', "/"),
-                size: *size,
-                is_dir: folder == "+" || attrs.contains('D'),
-            });
+            let mut e = std::mem::take(cur);
+            e.path = e.path.replace('\\', "/");
+            e.is_dir = folder == "+" || attrs.contains('D');
+            entries.push(e);
         }
-        path.clear();
+        *cur = ArchiveEntry::default();
         attrs.clear();
         folder.clear();
-        *size = 0;
         *have = false;
     };
     for line in stdout.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() {
-            flush(&mut path, &mut size, &mut attrs, &mut folder, &mut have);
+            flush(&mut cur, &mut attrs, &mut folder, &mut have);
             continue;
         }
-        let Some((k, v)) = line.split_once(" = ") else { continue };
+        let Some((k, v)) = line.split_once(" = ").or_else(|| line.strip_suffix(" =").map(|k| (k, ""))) else {
+            continue;
+        };
         have = true;
+        let v = v.trim();
         match k.trim() {
-            "Path" => path = v.trim().to_string(),
-            "Size" => size = v.trim().parse().unwrap_or(0),
-            "Attributes" => attrs = v.trim().to_string(),
-            "Folder" => folder = v.trim().to_string(),
+            "Path" => cur.path = v.to_string(),
+            "Size" => cur.size = v.parse().unwrap_or(0),
+            "Attributes" => attrs = v.to_string(),
+            "Folder" => folder = v.to_string(),
+            "Block" => cur.block = v.parse().ok(),
+            "Solid" => {
+                cur.solid = match v {
+                    "+" => Some(true),
+                    "-" => Some(false),
+                    _ => None,
+                }
+            }
             _ => {}
         }
     }
-    flush(&mut path, &mut size, &mut attrs, &mut folder, &mut have);
+    flush(&mut cur, &mut attrs, &mut folder, &mut have);
     entries
+}
+
+/// Bytes 7-Zip must decompress (and throw away) before it reaches `entries[idx]` when
+/// extracting that one member: zero for zip and non-solid entries, otherwise the files
+/// packed ahead of it in the same solid stream. Listing order is packing order.
+pub fn bytes_before(archive: &Path, entries: &[ArchiveEntry], idx: usize) -> u64 {
+    if is_zip(archive) {
+        return 0;
+    }
+    let target = &entries[idx];
+    let earlier = entries[..idx].iter().filter(|e| !e.is_dir);
+    match (target.block, target.solid) {
+        (Some(b), _) => earlier.filter(|e| e.block == Some(b)).map(|e| e.size).sum(),
+        (None, Some(false)) => 0,
+        // Unknown layout (solid RAR, other formats): assume one stream.
+        (None, _) => earlier.map(|e| e.size).sum(),
+    }
 }
 
 // ---------------------------------------------------------------------- extraction
@@ -299,7 +330,9 @@ fn zip_mtime(dt: zip::DateTime) -> Option<std::time::SystemTime> {
 
 fn extract_zip(path: &Path, dest: &Path, members: Option<&[String]>) -> Result<()> {
     let mut archive = zip::ZipArchive::new(io::BufReader::new(fs::File::open(path)?))?;
-    let mut buf = vec![0u8; 1 << 20];
+    // Parent folders already created: create_dir_all per file is two syscalls even when
+    // the folder exists, and archives hold thousands of files in a handful of folders.
+    let mut made: HashSet<PathBuf> = HashSet::new();
     for i in 0..archive.len() {
         let mut f = archive.by_index(i)?;
         if f.encrypted() {
@@ -313,28 +346,34 @@ fn extract_zip(path: &Path, dest: &Path, members: Option<&[String]>) -> Result<(
         let Some(rel) = f.enclosed_name() else { bail!("unsafe path in zip: {raw}") };
         let out = dest.join(rel);
         if f.is_dir() {
-            fs::create_dir_all(&out)?;
+            if made.insert(out.clone()) {
+                fs::create_dir_all(&out)?;
+            }
             continue;
         }
         if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if out.exists() {
-            let _ = make_writable(&out);
-        }
-        {
-            let mut w = io::BufWriter::with_capacity(1 << 20, fs::File::create(&out)?);
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                io::Write::write_all(&mut w, &buf[..n])?;
+            if !made.contains(parent) {
+                fs::create_dir_all(parent)?;
+                made.insert(parent.to_path_buf());
             }
-            io::Write::flush(&mut w)?;
         }
+        let file = match fs::File::create(&out) {
+            Ok(file) => file,
+            // A read-only file from an earlier duplicate entry: clear the bit and retry.
+            Err(_) if out.exists() => {
+                make_writable(&out)?;
+                fs::File::create(&out)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let cap = usize::try_from(f.size()).unwrap_or(usize::MAX).clamp(8 << 10, 1 << 20);
+        let mut w = io::BufWriter::with_capacity(cap, file);
+        io::copy(&mut f, &mut w)?;
+        let file = w.into_inner().map_err(|e| e.into_error())?;
+        // Stamp the time on the open handle: reopening every file just to set it doubles
+        // the opens, and on Windows each open-for-write is another antivirus scan.
         if let Some(mt) = f.last_modified().and_then(zip_mtime) {
-            let _ = crate::util::set_mtime(&out, mt);
+            let _ = file.set_modified(mt);
         }
     }
     Ok(())
@@ -366,13 +405,43 @@ fn missing_after_extract(path: &Path, dest: &Path, members: Option<&[String]>) -
     Ok(missing)
 }
 
+/// A list file beside `dest` naming `members`, one per line (UTF-8). Thousands of member
+/// names do not fit Windows' 32K command line.
+struct ListFile(PathBuf);
+
+impl ListFile {
+    fn write(dest: &Path, members: &[String]) -> Result<Self> {
+        let mut name = dest.file_name().unwrap_or_default().to_os_string();
+        name.push(".members.txt");
+        let path = dest.with_file_name(name);
+        let mut body = String::with_capacity(members.iter().map(|m| m.len() + 1).sum());
+        for m in members {
+            // 7-Zip on Windows accepts `/`, but its own separator leaves nothing to chance.
+            #[cfg(windows)]
+            let m = &m.replace('/', "\\");
+            body.push_str(m);
+            body.push('\n');
+        }
+        fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ListFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn extract_7z(path: &Path, dest: &Path, members: Option<&[String]>) -> Result<Vec<String>> {
     let exe = ensure_7za()?;
     let out_flag = format!("-o{}", dest.display());
     let p = path.to_string_lossy().to_string();
     let mut args: Vec<&str> = vec!["x", "-y", "-sccUTF-8", &out_flag, &p];
-    if let Some(ms) = members {
-        args.extend(ms.iter().map(String::as_str));
+    let list = members.map(|ms| ListFile::write(dest, ms)).transpose()?;
+    let list_arg = list.as_ref().map(|l| format!("@{}", l.0.display()));
+    if let Some(arg) = &list_arg {
+        args.extend(["-scsUTF-8", arg.as_str()]);
     }
     let out = run_7z(&exe, &args)?;
     if out.status.success() {
@@ -406,10 +475,29 @@ mod tests {
             ArchiveEntry {
                 path: "a/b.esp".into(),
                 size: 10,
-                is_dir: false
+                ..Default::default()
             }
         );
         assert!(e[1].is_dir);
+    }
+
+    #[test]
+    fn slt_blocks_and_decode_cost() {
+        let out = "Path = W\nSize = 0\nAttributes = D\nBlock = \n\n\
+                   Path = W/big.dds\nSize = 500\nAttributes = A\nBlock = 0\n\n\
+                   Path = W/other.dds\nSize = 70\nAttributes = A\nBlock = 1\n\n\
+                   Path = W/fomod/ModuleConfig.xml\nSize = 9\nAttributes = A\nBlock = 0\n\n";
+        let e = parse_slt(out);
+        assert_eq!(e.len(), 4);
+        assert!(e[0].is_dir && e[0].block.is_none());
+        assert_eq!(e[3].block, Some(0));
+        let p = Path::new("x.7z");
+        assert_eq!(bytes_before(p, &e, 3), 500);
+        assert_eq!(bytes_before(p, &e, 2), 0);
+        let rar = parse_slt("Path = a\nSize = 40\nSolid = -\n\nPath = b\nSize = 5\nSolid = -\n\n");
+        assert_eq!(bytes_before(Path::new("x.rar"), &rar, 1), 0);
+        let unknown = parse_slt("Path = a\nSize = 40\n\nPath = b\nSize = 5\n\n");
+        assert_eq!(bytes_before(Path::new("x.rar"), &unknown, 1), 40);
     }
 
     #[test]

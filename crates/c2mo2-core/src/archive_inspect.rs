@@ -214,7 +214,7 @@ pub fn run_inspect(downloads_json: &Path, out: Option<&Path>, jobs: usize, rep: 
     let done = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(total));
     let failures = Mutex::new(Vec::new());
-    crate::util::pool(jobs).install(|| {
+    crate::util::pool(crate::util::local_jobs(jobs)).install(|| {
         let _ = candidates.par_iter().try_for_each(|entry| {
             if rep.cancelled() {
                 return Err(());
@@ -327,6 +327,7 @@ mod tests {
             path: p.into(),
             size: 1,
             is_dir: dir,
+            ..Default::default()
         }
     }
 
