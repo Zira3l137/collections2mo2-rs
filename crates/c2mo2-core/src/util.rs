@@ -114,6 +114,55 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Whether `ModOrganizer.exe` from `instance_dir` is running. MO2 writes its in-memory
+/// order back to the profile when it exits, undoing any change made underneath it.
+#[cfg(windows)]
+pub fn mod_organizer_running(instance_dir: &Path) -> bool {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let ours = instance_dir.join("ModOrganizer.exe");
+    // SAFETY: plain Win32 calls on handles this function opens and closes; the entry
+    // and path buffers outlive every call that writes to them.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        let mut more = Process32FirstW(snap, &mut entry) != 0;
+        while more && !found {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("ModOrganizer.exe") {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                if process.is_null() {
+                    // Can't see whose it is (another user's, elevated): assume ours.
+                    found = true;
+                } else {
+                    let mut buf = [0u16; 1024];
+                    let mut n = buf.len() as u32;
+                    found = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut n) == 0
+                        || same_path(&PathBuf::from(OsString::from_wide(&buf[..n as usize])), &ours);
+                    CloseHandle(process);
+                }
+            }
+            more = Process32NextW(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+pub fn mod_organizer_running(_instance_dir: &Path) -> bool {
+    false
+}
+
 /// Lowercased extension including the dot (`.esp`), or `""`.
 pub fn ext_lower(name: &str) -> String {
     match name.rfind('.') {
