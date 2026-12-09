@@ -1771,6 +1771,10 @@ pub struct RenderOptions {
     pub window: String,
     pub keep_inis: bool,
     pub report_out: Option<PathBuf>,
+    /// Only restore the curated mod order, separators and plugin order ("Group mods"):
+    /// back up the three order files first, keep every row's enabled state, and leave
+    /// INIs, `settings.ini` and `ModOrganizer.ini` alone.
+    pub order_only: bool,
 }
 
 impl Default for RenderOptions {
@@ -1787,6 +1791,7 @@ impl Default for RenderOptions {
             window: "keep".into(),
             keep_inis: false,
             report_out: None,
+            order_only: false,
         }
     }
 }
@@ -1840,6 +1845,13 @@ pub fn render_instance(instance_dir: &Path, led: &mut Ledger, opts: &RenderOptio
     fs::create_dir_all(instance_dir.join("overwrite"))?;
     let profile_dir = instance_dir.join("profiles").join(&profile_name);
     fs::create_dir_all(&profile_dir)?;
+    let backup = if opts.order_only {
+        let dir = backup_order_files(&instance_dir, &profile_name)?;
+        rep.log(&format!("backed up the previous order to {}", dir.display()));
+        Some(dir)
+    } else {
+        None
+    };
 
     // -- separators: folders on disk, and which layer owns each
     let mut separators_by_layer: BTreeMap<usize, Vec<String>> = layers.iter().map(|l| (l.index, vec![])).collect();
@@ -1919,9 +1931,11 @@ pub fn render_instance(instance_dir: &Path, led: &mut Ledger, opts: &RenderOptio
     let rows: Vec<(String, String)> = final_names
         .iter()
         .map(|n| {
-            let m = markers
+            // Regrouping keeps what the user enabled or disabled; a full render resets it.
+            let (first, second) = if opts.order_only { (&old_marker, &markers) } else { (&markers, &old_marker) };
+            let m = first
                 .get(n.as_str())
-                .or_else(|| old_marker.get(n.as_str()))
+                .or_else(|| second.get(n.as_str()))
                 .copied()
                 .filter(|m| !m.is_empty())
                 .unwrap_or("+");
@@ -1959,10 +1973,11 @@ pub fn render_instance(instance_dir: &Path, led: &mut Ledger, opts: &RenderOptio
         let result: Vec<(String, bool)> = merged
             .into_iter()
             .map(|n| {
-                let enabled = enabled_by_name
-                    .get(n.as_str())
-                    .copied()
-                    .unwrap_or_else(|| old_markers.get(n.as_str()).copied().unwrap_or("*") == "*");
+                let old = old_markers.get(n.as_str()).map(|m| *m == "*");
+                let enabled = match (opts.order_only, old) {
+                    (true, Some(was)) => was,
+                    _ => enabled_by_name.get(n.as_str()).copied().or(old).unwrap_or(true),
+                };
                 (n, enabled)
             })
             .collect();
@@ -1973,12 +1988,16 @@ pub fn render_instance(instance_dir: &Path, led: &mut Ledger, opts: &RenderOptio
     let plugin_rows = merge_plugin_file("plugins.txt", render_plugins_txt)?;
     let loadorder_rows = merge_plugin_file("loadorder.txt", render_loadorder_txt)?;
 
-    let settings_path = profile_dir.join("settings.ini");
-    write_keeping_newlines(&settings_path, SETTINGS_INI)?;
-    files_written.push(settings_path.to_string_lossy().into_owned());
+    if !opts.order_only {
+        let settings_path = profile_dir.join("settings.ini");
+        write_keeping_newlines(&settings_path, SETTINGS_INI)?;
+        files_written.push(settings_path.to_string_lossy().into_owned());
+    }
 
     // -- INI tweaks, layer by layer, each key recorded with what it replaced
-    if opts.keep_inis {
+    if opts.order_only {
+        // Regrouping is about order; display and INI choices stay as the user left them.
+    } else if opts.keep_inis {
         rep.log("keep-inis: profile INIs left untouched (no seeding, tweaks, display settings)");
     } else {
         let (seeded, notes) = seed_profile_inis(&profile_dir, &game_name, &game_path)?;
@@ -2016,22 +2035,24 @@ pub fn render_instance(instance_dir: &Path, led: &mut Ledger, opts: &RenderOptio
     }
 
     // -- ModOrganizer.ini
-    let all_tools: Vec<Value> = layers.iter().flat_map(|l| l.tools().iter().cloned()).collect();
-    let blocks = build_custom_executables(&order.entries, &all_tools, &game_path, Some(&mods_dir));
-    let ini_path = instance_dir.join("ModOrganizer.ini");
-    let added = update_mo2_ini(
-        &ini_path,
-        &game_name,
-        &game_path,
-        &profile_name,
-        &opts.mo2_version,
-        &blocks,
-        mo2_download_directory(&instance_dir, led).as_deref(),
-    )?;
-    if !added.is_empty() {
-        rep.log(&format!("ModOrganizer.ini: {} executable(s) registered", added.len()));
+    if !opts.order_only {
+        let all_tools: Vec<Value> = layers.iter().flat_map(|l| l.tools().iter().cloned()).collect();
+        let blocks = build_custom_executables(&order.entries, &all_tools, &game_path, Some(&mods_dir));
+        let ini_path = instance_dir.join("ModOrganizer.ini");
+        let added = update_mo2_ini(
+            &ini_path,
+            &game_name,
+            &game_path,
+            &profile_name,
+            &opts.mo2_version,
+            &blocks,
+            mo2_download_directory(&instance_dir, led).as_deref(),
+        )?;
+        if !added.is_empty() {
+            rep.log(&format!("ModOrganizer.ini: {} executable(s) registered", added.len()));
+        }
+        files_written.push(ini_path.to_string_lossy().into_owned());
     }
-    files_written.push(ini_path.to_string_lossy().into_owned());
 
     // -- ledger
     for layer in &layers {
@@ -2079,6 +2100,7 @@ pub fn render_instance(instance_dir: &Path, led: &mut Ledger, opts: &RenderOptio
             "loadorder": loadorder_rows.len(),
         },
         "files_written": files_written,
+        "backup": backup.as_ref().map(|d| d.to_string_lossy().into_owned()),
         "warnings": warnings,
     });
     let report_path = opts
@@ -2115,6 +2137,126 @@ pub fn render_instance(instance_dir: &Path, led: &mut Ledger, opts: &RenderOptio
         ),
     );
     Ok(report)
+}
+
+// --------------------------------------------------------------- group mods
+
+/// The profile files that hold the order "Group mods" rewrites.
+pub const ORDER_FILES: [&str; 3] = ["modlist.txt", "plugins.txt", "loadorder.txt"];
+/// Order backups kept per instance; the oldest go first.
+const ORDER_BACKUPS_KEPT: usize = 10;
+
+fn order_backups_root(instance_dir: &Path) -> PathBuf {
+    instance_dir.join("c2mo2").join("backups").join("order")
+}
+
+/// One saved copy of a profile's order files, newest first from [`list_order_backups`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderBackup {
+    pub dir: PathBuf,
+    pub profile: String,
+    /// Local time it was taken, `YYYY-MM-DD HH:MM:SS`.
+    pub taken: String,
+}
+
+/// Copy the profile's order files to `c2mo2/backups/order/<stamp>/` and prune old copies.
+pub fn backup_order_files(instance_dir: &Path, profile_name: &str) -> Result<PathBuf> {
+    let root = order_backups_root(instance_dir);
+    let now = chrono::Local::now();
+    let mut dir = root.join(now.format("%Y%m%d-%H%M%S").to_string());
+    let mut n = 1;
+    while dir.exists() {
+        n += 1;
+        dir = root.join(format!("{}-{n}", now.format("%Y%m%d-%H%M%S")));
+    }
+    fs::create_dir_all(&dir)?;
+    let profile_dir = instance_dir.join("profiles").join(profile_name);
+    for name in ORDER_FILES {
+        let src = profile_dir.join(name);
+        if src.is_file() {
+            fs::copy(&src, dir.join(name)).with_context(|| format!("backing up {}", src.display()))?;
+        }
+    }
+    write_json(
+        &dir.join("backup.json"),
+        &json!({ "profile": profile_name, "taken": now.format("%Y-%m-%d %H:%M:%S").to_string() }),
+    )?;
+    for old in list_order_backups(instance_dir).into_iter().skip(ORDER_BACKUPS_KEPT) {
+        let _ = fs::remove_dir_all(&old.dir);
+    }
+    Ok(dir)
+}
+
+/// Saved order backups, newest first.
+pub fn list_order_backups(instance_dir: &Path) -> Vec<OrderBackup> {
+    let Ok(rd) = fs::read_dir(order_backups_root(instance_dir)) else {
+        return vec![];
+    };
+    let mut out: Vec<OrderBackup> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let dir = e.path();
+            let meta: Value = serde_json::from_slice(&fs::read(dir.join("backup.json")).ok()?).ok()?;
+            Some(OrderBackup {
+                profile: meta.get("profile")?.as_str()?.to_string(),
+                taken: meta.get("taken").and_then(Value::as_str).unwrap_or_default().to_string(),
+                dir,
+            })
+        })
+        .collect();
+    // Directory names start with the timestamp, so they sort by age.
+    out.sort_by(|a, b| b.dir.file_name().cmp(&a.dir.file_name()));
+    out
+}
+
+/// Put the newest order backup back in place and delete it, so each call steps one
+/// grouping further back. Returns the backup that was restored.
+pub fn restore_order_backup(instance_dir: &Path, rep: &dyn Reporter) -> Result<OrderBackup> {
+    let instance_dir = std::path::absolute(instance_dir)?;
+    if crate::util::mod_organizer_running(&instance_dir) {
+        bail!("Mod Organizer is running from this instance; close it first, or it writes its own order back on exit");
+    }
+    let Some(latest) = list_order_backups(&instance_dir).into_iter().next() else {
+        bail!("no order backup to restore: \"Group mods\" saves one each time it runs");
+    };
+    let profile_dir = instance_dir.join("profiles").join(&latest.profile);
+    if !profile_dir.is_dir() {
+        bail!("profile {} no longer exists in {}", q(&latest.profile), instance_dir.display());
+    }
+    for name in ORDER_FILES {
+        let src = latest.dir.join(name);
+        if src.is_file() {
+            fs::copy(&src, profile_dir.join(name)).with_context(|| format!("restoring {name}"))?;
+        }
+    }
+    fs::remove_dir_all(&latest.dir)?;
+    rep.log(&format!(
+        "restored the mod and plugin order of {} saved at {}",
+        q(&latest.profile),
+        latest.taken
+    ));
+    Ok(latest)
+}
+
+/// "Group mods": rebuild the curated mod order, separators and plugin load order from
+/// the instance's layers, keeping the user's own mods beside their neighbours and every
+/// row's enabled state. The previous order is backed up first; see
+/// [`restore_order_backup`].
+pub fn regroup_instance(instance_dir: &Path, rep: &dyn Reporter) -> Result<Value> {
+    let instance_dir = std::path::absolute(instance_dir)?;
+    if crate::util::mod_organizer_running(&instance_dir) {
+        bail!("Mod Organizer is running from this instance; close it first, or it writes its own order back on exit");
+    }
+    render_instance_dir(
+        &instance_dir,
+        &RenderOptions {
+            order_only: true,
+            keep_inis: true,
+            ..Default::default()
+        },
+        rep,
+    )
 }
 
 // --------------------------------------------------------------- single-file profile
@@ -2521,6 +2663,56 @@ mod tests {
                 "+D",
             ]
         );
+    }
+
+    #[test]
+    fn group_mods_restores_order_keeps_state_and_undoes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut led = layered_instance(dir);
+        led.save().unwrap();
+        fs::create_dir_all(dir.join("mods/My Mod")).unwrap();
+        render(dir, &mut led);
+        let profile = dir.join("profiles/Default");
+        fs::write(profile.join("settings.ini"), "[General]\nLocalSaves=true\n").unwrap();
+        // The user scrambled the list and disabled C; My Mod still sits after A.
+        let scrambled = "# header\n+D\n+B\n-C\n+My Mod\n+A\n";
+        fs::write(profile.join("modlist.txt"), scrambled).unwrap();
+        fs::write(profile.join("plugins.txt"), "# header\nMine.esp\n").unwrap();
+
+        regroup_instance(dir, &crate::reporter::NullReporter).unwrap();
+        let text = fs::read_to_string(profile.join("modlist.txt")).unwrap();
+        let mut rows: Vec<&str> = text.lines().skip(1).filter(|r| !r.starts_with("*DLC: ")).collect();
+        rows.reverse();
+        let (p1, p2) = (separator_name(1), separator_name(2));
+        let addon = layer_separator_name("Add On", "addon");
+        assert_eq!(
+            rows,
+            [&format!("-{p1}"), "+A", "+My Mod", "+B", &format!("-{p2}"), "-C", &format!("-{addon}"), "+D",]
+        );
+        // Order only: settings.ini is the user's, not reset to the default.
+        assert_eq!(fs::read_to_string(profile.join("settings.ini")).unwrap(), "[General]\nLocalSaves=true\n");
+
+        let backups = list_order_backups(dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].profile, "Default");
+        restore_order_backup(dir, &crate::reporter::NullReporter).unwrap();
+        assert_eq!(fs::read_to_string(profile.join("modlist.txt")).unwrap(), scrambled);
+        assert_eq!(fs::read_to_string(profile.join("plugins.txt")).unwrap(), "# header\nMine.esp\n");
+        assert!(list_order_backups(dir).is_empty());
+        assert!(restore_order_backup(dir, &crate::reporter::NullReporter).is_err());
+    }
+
+    #[test]
+    fn order_backups_are_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir_all(dir.join("profiles/P")).unwrap();
+        fs::write(dir.join("profiles/P/modlist.txt"), "+A\n").unwrap();
+        for _ in 0..ORDER_BACKUPS_KEPT + 3 {
+            backup_order_files(dir, "P").unwrap();
+        }
+        assert_eq!(list_order_backups(dir).len(), ORDER_BACKUPS_KEPT);
     }
 
     #[test]
