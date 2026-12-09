@@ -157,6 +157,8 @@ pub enum Action {
     Update,
     Tools,
     Wabbajack,
+    Group,
+    UndoGroup,
     Delete(PathBuf),
 }
 
@@ -168,6 +170,8 @@ impl Action {
             Action::Update => "Update layer",
             Action::Tools => "Install tools",
             Action::Wabbajack => "Export to Wabbajack",
+            Action::Group => "Group mods",
+            Action::UndoGroup => "Undo grouping",
             Action::Delete(_) => "Remove instance",
         }
     }
@@ -268,6 +272,8 @@ pub enum Message {
     ManageTool(String, bool),
     ToolsConfirm,
     ExportWabbajack,
+    GroupMods,
+    UndoGrouping,
     RemoveInstance,
     InstanceSized(PathBuf, u64),
     Confirmed(Action, bool),
@@ -430,6 +436,9 @@ pub struct App {
     theme: Theme,
     logo: image::Handle,
 }
+
+const MO2_RUNNING: &str =
+    "Mod Organizer is running from this instance. Close it first: it writes its own order back to the profile when it exits, which would undo the change.";
 
 fn confirm(title: &str, description: String, level: MessageLevel, then: impl FnOnce(bool) -> Message + Send + 'static) -> Task<Message> {
     let dialog = AsyncMessageDialog::new()
@@ -1235,6 +1244,36 @@ impl App {
                     }
                 })
             }
+            Message::GroupMods => {
+                let Some(inst) = self.m.instance.clone() else { return Task::none() };
+                if api::mod_organizer_running(&inst) {
+                    return inform("Group mods", MO2_RUNNING.into());
+                }
+                confirm(
+                    "Group mods",
+                    "Put every collection mod back under its separator in the curated order, and restore the curated plugin load order?\n\nMods you added yourself stay beside their neighbours, and anything you enabled or disabled stays that way. INI files are not touched.\n\nThe current order is backed up first; \"Undo grouping\" brings it back.".into(),
+                    MessageLevel::Info,
+                    |yes| Message::Confirmed(Action::Group, yes),
+                )
+            }
+            Message::UndoGrouping => {
+                let Some(inst) = self.m.instance.clone() else { return Task::none() };
+                if api::mod_organizer_running(&inst) {
+                    return inform("Undo grouping", MO2_RUNNING.into());
+                }
+                let Some((profile, taken)) = api::last_order_backup(&inst) else {
+                    return inform(
+                        "Undo grouping",
+                        "There is nothing to undo. \"Group mods\" saves the current order each time it runs.".into(),
+                    );
+                };
+                confirm(
+                    "Undo grouping",
+                    format!("Restore the mod and plugin order of profile \"{profile}\" as it was before \"Group mods\" ran at {taken}?"),
+                    MessageLevel::Info,
+                    |yes| Message::Confirmed(Action::UndoGroup, yes),
+                )
+            }
             Message::RemoveInstance => {
                 let Some(inst) = self.m.instance.clone() else {
                     self.m.status = "Load an instance first.".into();
@@ -1267,6 +1306,12 @@ impl App {
                 }
                 let Some(inst) = self.m.instance.clone() else { return Task::none() };
                 match action {
+                    Action::Group => self.run_action(Action::Group, move |rep| {
+                        c2mo2_core::profile::regroup_instance(&inst, rep).map(|_| ()).map_err(|e| format!("{e:#}"))
+                    }),
+                    Action::UndoGroup => self.run_action(Action::UndoGroup, move |rep| {
+                        c2mo2_core::profile::restore_order_backup(&inst, rep).map(|_| ()).map_err(|e| format!("{e:#}"))
+                    }),
                     Action::Remove => {
                         let Some((slug, _)) = self.selected_layer() else { return Task::none() };
                         self.run_action(Action::Remove, move |rep| {
@@ -2374,6 +2419,8 @@ impl App {
             secondary("Remove layer").on_press_maybe(idle(Message::RemoveLayer)),
             secondary("Install tools...").on_press_maybe(idle(Message::ShowTools(!m.tools_open))),
             secondary("Export to Wabbajack").on_press_maybe(idle(Message::ExportWabbajack)),
+            secondary("Group mods").on_press_maybe(idle(Message::GroupMods)),
+            ghost("Undo grouping").on_press_maybe(idle(Message::UndoGrouping)),
         ]
         .spacing(8)
         .align_y(Center);

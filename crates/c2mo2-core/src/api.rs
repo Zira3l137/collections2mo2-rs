@@ -696,6 +696,19 @@ pub fn launch_mod_organizer(instance_dir: &Path) -> ApiResult<()> {
         .map_err(|e| ApiError::msg(format!("could not start {}: {e}", exe.display())))
 }
 
+/// Whether this instance's `ModOrganizer.exe` is running (always `false` off Windows).
+pub fn mod_organizer_running(instance_dir: &Path) -> bool {
+    crate::util::mod_organizer_running(instance_dir)
+}
+
+/// The order backup "Undo grouping" would restore: `(profile, taken at)`.
+pub fn last_order_backup(instance_dir: &Path) -> Option<(String, String)> {
+    crate::profile::list_order_backups(instance_dir)
+        .into_iter()
+        .next()
+        .map(|b| (b.profile, b.taken))
+}
+
 pub fn open_folder(path: &Path) -> ApiResult<()> {
     if !path.exists() {
         return Err(ApiError::msg(format!("{} does not exist.", path.display())));

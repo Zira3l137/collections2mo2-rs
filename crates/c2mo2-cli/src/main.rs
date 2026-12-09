@@ -431,6 +431,20 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
+    /// Restore the collections' curated mod grouping and plugin load order
+    ///
+    /// Rebuilds modlist.txt (separators and mod order), plugins.txt and loadorder.txt
+    /// from the instance's layers. Mods you added stay beside their neighbours, and
+    /// whatever you enabled or disabled stays that way. INIs are not touched. The old
+    /// order is backed up first; `--undo` puts the newest backup back.
+    Group {
+        /// The instance directory
+        #[arg(long)]
+        instance: PathBuf,
+        /// Restore the order saved by the last `group` run instead
+        #[arg(long)]
+        undo: bool,
+    },
     /// Install optional modding tools into an MO2 instance
     Tools {
         #[command(subcommand)]
@@ -928,6 +942,19 @@ fn run(cli: Cli, rep: &ConsoleReporter) -> i32 {
             update::run_update(&opts, rep).code
         }
         Command::Status { instance, offline } => update::run_status(&instance, offline, rep),
+        Command::Group { instance, undo } => {
+            let dir = std::path::absolute(&instance).unwrap_or(instance);
+            let result = if undo {
+                profile::restore_order_backup(&dir, rep).map(|_| ())
+            } else {
+                migrate_legacy_instance(&Paths::new(&dir), rep);
+                profile::regroup_instance(&dir, rep).map(|_| ())
+            };
+            match result {
+                Ok(()) => 0,
+                Err(e) => fail(format!("{e:#}"), 1),
+            }
+        }
         Command::Tools { cmd } => run_tools(cmd, rep),
         Command::Wabbajack {
             instance,

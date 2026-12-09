@@ -263,6 +263,15 @@ The collections' own mods are different: `add`, `remove` and `update` rebuild th
 order from the collections every time, so moving one of them by hand in MO2 does not
 last. Put your own changes in your own mods instead.
 
+## My mod order or separators got messed up. How do I get the curated order back?
+
+Close Mod Organizer, then click **Group mods** on the Manage tab (or run
+`c2mo2 group --instance <instance>`). It puts every collection mod back under its
+separator in the curated order and restores the curated plugin load order. Your own mods
+stay beside their neighbours, nothing you enabled or disabled changes, and INIs are not
+touched. The previous order is backed up first: **Undo grouping** (`c2mo2 group --undo`)
+brings it back.
+
 ## Mods sat under the wrong separator, or above the DLC rows
 
 Before 0.2.4 each separator was written *below* its group in Mod Organizer's list. Every

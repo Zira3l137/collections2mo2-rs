@@ -8,7 +8,7 @@ registered in.
 - [Nexus Mods sign-in](#nexus-mods-sign-in)
 - [Pipeline](#pipeline) - `create`: one command, a full instance
 - [Instance lifecycle](#instance-lifecycle) - `add`, `remove`, `update`, `status`,
-  `profile-instance`
+  `group`, `profile-instance`
 - [Tools](#tools) - `tools list` / `install` / `remove` / `refresh`
 - [Export](#export) - `wabbajack`
 - [Low-level stages](#low-level-stages) - `fetch`, `report`, `download`, `inspect`,
@@ -165,6 +165,32 @@ many `mods/` folders belong to a collection, a tool, or you, the tools installed
 whether the rendered profile still matches the ledger. A layer a `--skip-errors` run
 left mods out of shows a `NOT installed (skipped by the last run): N` line; retry those
 mods with `create`/`add`/`update` again or `c2mo2 install --only <mod> --force`.
+
+### `c2mo2 group`
+
+Restore the collections' curated mod grouping and plugin load order - the same order
+`create` writes after installing - without re-installing anything. The GUI's **Group
+mods** button on the Manage tab does the same.
+
+```
+c2mo2 group --instance INSTANCE [--undo]
+```
+
+| option | description |
+| --- | --- |
+| `--instance INSTANCE` | the instance directory (**required**) |
+| `--undo` | put back the order saved by the last `group` run instead |
+
+Rewrites the profile's `modlist.txt` (separators and mod order), `plugins.txt` and
+`loadorder.txt` from every layer. Separator folders that were deleted come back. Mods
+and plugins you added stay beside their neighbours, and every row keeps the enabled or
+disabled state you gave it. INIs, `settings.ini` and `ModOrganizer.ini` are not
+touched.
+
+Each run first copies the three files to `c2mo2/backups/order/<timestamp>/` (the last
+10 are kept); `--undo` restores the newest copy and removes it, so repeated undos step
+further back. Both refuse to run while this instance's Mod Organizer is open: MO2
+writes its own order back to the profile when it exits.
 
 ### `c2mo2 profile-instance`
 
