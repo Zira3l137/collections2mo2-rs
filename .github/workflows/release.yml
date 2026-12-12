@@ -165,3 +165,41 @@ jobs:
           files: |
             ${{ env.ZIP_PATH }}
             artifacts/*.tar.gz
+
+  nexusmods:
+    needs: release
+    if: vars.NEXUSMODS_FILE_ID != '' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download published Windows ZIP
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MOD_ID: ${{ vars.NEXUSMODS_MOD_ID }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          zip="c2mo2-gui-$tag-windows-x64.zip"
+          gh release download "$tag" --pattern "$zip"
+          echo "filename=$zip" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$MOD_ID" ]]; then
+            gh release view "$tag" --json body > release.json
+            echo "notes=$(jq -c '.body // ""' release.json)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish Windows build to Nexus Mods
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ vars.NEXUSMODS_FILE_ID }}
+          filename: ${{ steps.package.outputs.filename }}
+          version: ${{ steps.package.outputs.version }}
+          display_name: C2MO2 GUI V${{ steps.package.outputs.version }} Windows x64
+          archive_existing_version: true
+          update_mod_version: true
+          allow_mod_manager_download: false
+          mod_id: ${{ vars.NEXUSMODS_MOD_ID }}
+          changelog: ${{ fromJSON(steps.package.outputs.notes || '""') }}

@@ -54,6 +54,17 @@ Until signing is switched on the executables are unsigned; Windows SmartScreen w
 on first launch ("Windows protected your PC"). Click "More info" -> "Run anyway" to
 proceed.
 
+### Nexus Mods
+
+Upload the first Windows ZIP manually. In GitHub Settings → Secrets and variables →
+Actions, add the repository secret `NEXUSMODS_API_KEY` and set the repository variable
+`NEXUSMODS_FILE_ID` to the existing file's ID from the Nexus Files tab (Advanced).
+Optionally set `NEXUSMODS_MOD_ID` to copy GitHub release notes into the Nexus changelog.
+
+Stable tags such as `v0.2.5` publish the same ZIP as a manual download named
+`C2MO2 GUI V0.2.5 Windows x64`, archive the previous version and update the page
+version. The page title stays unchanged. Unset `NEXUSMODS_FILE_ID` to disable uploads.
+
 ## Antivirus false positives
 
 Windows Defender flagged the Python-era PyInstaller builds (`Wacatac`/`Wacapew`-style
